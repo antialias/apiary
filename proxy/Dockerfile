@@ -1,6 +1,8 @@
 # apiary-proxy: the switch proxy, shared edition. Build context: proxy/.
-# The proxy is stdlib-only Go, so the binary is cross-compiled on the build machine for each
-# target platform (no emulation) and runs on distroless static, which carries CA certificates.
+# The shared edition's code imports only Go's standard library (go.mod's one requirement is for
+# code this edition leaves out), so the build downloads nothing; the binary is cross-compiled on
+# the build machine for each target platform (no emulation) and runs on distroless static, which
+# carries CA certificates.
 # Keep the Go version equal to go.mod's `go` line.
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 ARG TARGETOS
