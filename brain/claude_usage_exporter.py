@@ -3646,7 +3646,9 @@ def _api_check(route, account, standing, pots, now, stale_max, ledger, request):
                 shut: no (balance), until a reading shows money (until_paid)
                 with topup off, and with on until the hourly refill: the
                 empty reading's as_of + TOPUP_REFILL_S, else the next poll
-                once that has passed (§1.9);
+                once that has passed (§1.9). A shut with a shut_until (a
+                report on a pot no poll reads) is no (balance) until then,
+                and from then on no shut at all;
       rolling_count  used + what the request counts > limit, for a count that
                 binds the route's model: no (spent) until the next poll (a
                 rolling count names no reset);
@@ -3670,9 +3672,14 @@ def _api_check(route, account, standing, pots, now, stale_max, ledger, request):
     req = request or {}
     cost = req.get("max_cost")
     bal = pot.get("balance")
-    if pot.get("open") is False or (bal is not None and (bal < cost if cost is not None else bal <= 0)):
+    lapses = pot.get("shut_until")
+    shut = pot.get("open") is False and (lapses is None or now < lapses)
+    short = bal is not None and (bal < cost if cost is not None else bal <= 0)
+    if shut or short:
         until = "until_paid"
-        if ((pots or {}).get(pot_id) or {}).get("topup") == "on":
+        if lapses is not None and not short:
+            until = lapses
+        elif ((pots or {}).get(pot_id) or {}).get("topup") == "on":
             until = standing["as_of"] + TOPUP_REFILL_S
             if until <= now:
                 until = standing.get("next_poll_at")
@@ -5544,6 +5551,15 @@ def _preferred_payload(t):
 REPORTS_POST_MAX = 500      # events per POST
 REPORT_AHEAD_S = 60         # a read_at further ahead of the brain's clock is refused
 REPORT_RESET_SLACK_S = 600  # the proxy's recResetSlack: one period's reset, read to two precisions
+# How long a report holds a money pot no poll reads (_pot_unread) shut: a
+# refusal for money there shuts the pot for a minute, published as the pot's
+# shut_until, and then the next request is sent as the test. It is short
+# because nothing but a request can show money on such a pot, and a request
+# the provider refuses for money charges nothing: a long hold only keeps a
+# paid-up account shut. A refusal again shuts it again, for as long. A proxy
+# that closes the account itself on that refusal holds it for the same
+# minute, from just after its report, so its closure is the hold that binds.
+UNREAD_SHUT_S = 60
 _REPORT_KINDS = ("reading", "refusal", "ledger", "served")
 _REPORT_WINDOW_KEYS = frozenset(("id", "kind", "account", "read_at", "window", "used_pct",
                                  "resets_at"))
@@ -5564,13 +5580,15 @@ _REPORT_LIMIT_RE = re.compile(r"(model|pool):(.+)")  # fullmatch
 # per window (and the account's money pot: a subscription's credits, an api
 # account's own pot) and per field, the newest reported value and the read_at
 # it was read at. A field leaves once a poll that started after it lands; on a
-# pot no poll reads (_pot_unread), once a counted ledger entry on it or the
-# owner's re-check is newer (_prune_reports).
+# pot no poll reads (_pot_unread), once UNREAD_SHUT_S has passed or a counted
+# ledger entry on it or the owner's re-check is newer (_prune_reports).
 #   reported
 # {account: read_at}: the newest accepted report of an api account's money pot
 # shut, which starts a prepaid account's dry (notices.py) and outlives the
 # report itself: on a pot the poll reads, the next poll replaces the report,
-# and only money showing ends the dry.
+# on one no poll reads UNREAD_SHUT_S lapses it, and only money showing ends
+# the dry. A report too old to hold the pot still counts here while it is
+# newer than what ends a dry there (_report_money_floor).
 #   shut_reports
 # {(account, window id): {refused_at, until, resets, by_reading, seen {used_pct, resets_at}}}:
 # the windows a refusal holds at 100. until is the record's end (learned from a
@@ -5678,7 +5696,7 @@ def _report_event(t, ev, roster, by_name, now, reporter=None):
     rd, good = res.get("reading"), res.get("good_ts")
     measured = rd is not None and good is not None
     if kind == "reading" and "pot" in ev:
-        return _report_credits(t, ev, acct, roster[acct], rd, measured, good, at)
+        return _report_credits(t, ev, acct, roster[acct], rd, measured, good, at, now)
     keys = _REPORT_WINDOW_KEYS if kind == "reading" else _REPORT_REFUSAL_KEYS
     bad = sorted(set(ev) - keys)
     if bad:
@@ -5765,9 +5783,10 @@ def _pot_unread(rd, pot):
 
 
 def _report_money_floor(t, acct, provider, good, unread):
-    """What a report on the account's money pot must be newer than: the poll's
-    start, or, on a pot no poll reads, the newest counted ledger entry on it
-    and the owner's last re-check, the two things that end a shut there."""
+    """What a report on the account's money pot must be newer than to show
+    the pot shut where money has not shown since: the poll's start, or, on a
+    pot no poll reads, the newest counted ledger entry on it and the owner's
+    last re-check. It is also what a dry must start after (shut_reports)."""
     if not unread:
         return good
     pid = f"{acct}/{_money_pot(provider)}"
@@ -5778,11 +5797,20 @@ def _report_money_floor(t, acct, provider, good, unread):
     return max(counted, epoch)
 
 
-def _report_credits(t, ev, acct, provider, rd, measured, good, at):
+def _report_hold_floor(floor, unread, now):
+    """What a report on the money pot must be newer than to hold it now: the
+    money floor, and on a pot no poll reads also UNREAD_SHUT_S ago, when a
+    shut there lapses."""
+    return max(floor, now - UNREAD_SHUT_S) if unread else floor
+
+
+def _report_credits(t, ev, acct, provider, rd, measured, good, at, now):
     """A reading of the account's money pot: a subscription's credits (a
     codex response's credits header), or an api account's own pot shut (the
     proxy's door refused for money, e.g. a 402). Any other pot is
-    refused."""
+    refused. On a pot no poll reads, a shut older than UNREAD_SHUT_S holds
+    nothing, but still counts for the notices' dry while it is newer than
+    the money floor."""
     bad = sorted(set(ev) - _REPORT_CREDITS_KEYS)
     if bad:
         return "refused", f"unknown key(s) {bad}"
@@ -5797,16 +5825,18 @@ def _report_credits(t, ev, acct, provider, rd, measured, good, at):
         return "refused", "balance must be a number, or null"
     if not measured:
         return "ignored", "an account the brain has never measured"
-    floor = _report_money_floor(t, acct, provider, good, _pot_unread(rd, pot))
+    unread = _pot_unread(rd, pot)
+    floor = _report_money_floor(t, acct, provider, good, unread)
+    hold = _report_hold_floor(floor, unread, now)
     took = False
     with t.reports_lock:
         if open_ is False:
-            shut = _reports_keep(t.reported, (acct, "money"), "open", False, at, floor)
-            if shut and provider in _API_POTS:
-                t.shut_reports[acct] = max(at, t.shut_reports.get(acct) or 0)
-            took |= shut
+            took |= _reports_keep(t.reported, (acct, "money"), "open", False, at, hold)
+            if at > floor and provider in _API_POTS and at > (t.shut_reports.get(acct) or 0):
+                t.shut_reports[acct] = at
+                took = True
         if bal is not None:
-            took |= _reports_keep(t.reported, (acct, "money"), "balance", float(bal), at, floor)
+            took |= _reports_keep(t.reported, (acct, "money"), "balance", float(bal), at, hold)
         _reports_tidy(t, acct)
     return ("applied", None) if took else ("ignored", "no newer than what the brain holds")
 
@@ -11449,8 +11479,9 @@ def _reported_result(res, rep):
     newer resets_at replaces the poll's, and a window the poll does not
     carry is added by a reading that carries its use (a reset alone adds
     nothing, and leaves a window's as_of as it was). The credits pot's open
-    (only ever false) and balance are
-    merged the same way. res itself when nothing reported is newer, or the
+    (only ever false) and balance are merged the same way; on a pot no poll
+    reads they stand until _prune_reports ends them, and a shut there
+    carries shut_until, the instant it lapses. res itself when nothing reported is newer, or the
     account was never measured."""
     rd, good = res.get("reading"), res.get("good_ts")
     if not rd or good is None or not rep:
@@ -11497,6 +11528,11 @@ def _reported_result(res, rep):
             pots.append(pot)
         if "open" in credits:
             pot.update(open=False, open_basis=pot.get("open_basis") or "exact")
+            if unread:
+                # The instant the shut lapses (UNREAD_SHUT_S): every check,
+                # the brain's and the proxy's, reads the pot shut until then
+                # and not after, whenever the report itself leaves.
+                pot["shut_until"] = credits["open"]["at"] + UNREAD_SHUT_S
         if "balance" in credits:
             lim = _reading_limit(pot, "balance")
             if lim is None:
@@ -11657,8 +11693,9 @@ def _decision_view(t, snap, now):
 def _prune_reports(t, snap, now):
     """At the start of every compute_preferred: forget each reported field a
     poll that started after it has replaced (also by leaving its window
-    out), and every report on an account no longer polled or never
-    measured; end each hold the proxy's rule ends (_hold_judge), and keep
+    out), each report on a pot no poll reads once it has lapsed
+    (_report_hold_floor), and every report on an account no longer polled
+    or never measured; end each hold the proxy's rule ends (_hold_judge), and keep
     the until a hold learns from a reading; end each limit's hold at its
     until or the owner's re-check (_limit_ended). Caller holds _plock."""
     by_name = {r["name"]: r for r in snap}
@@ -11673,8 +11710,9 @@ def _prune_reports(t, snap, now):
         if good is None:
             continue
         provider = res.get("provider")
-        floors[acct] = _report_money_floor(t, acct, provider, good,
-                                           _pot_unread(res.get("reading"), _money_pot(provider)))
+        unread = _pot_unread(res.get("reading"), _money_pot(provider))
+        floors[acct] = _report_hold_floor(_report_money_floor(t, acct, provider, good, unread),
+                                          unread, now)
     with t.reports_lock:
         for acct in list(t.reported):
             res = by_name.get(acct) or {}
@@ -11683,9 +11721,10 @@ def _prune_reports(t, snap, now):
             for node in (rep.get("windows") or {}).values():
                 for field in [f for f, v in node.items() if good is None or v["at"] <= good]:
                     del node[field]
-            # A pot no poll reads keeps a shut until a counted ledger entry on
-            # it or the owner's re-check is newer (_report_money_floor); a
-            # report that arrived since the floors were taken waits a pass.
+            # A pot no poll reads keeps a shut until UNREAD_SHUT_S has passed,
+            # or a counted ledger entry on it or the owner's re-check is newer
+            # (_report_hold_floor); a report that arrived since the floors
+            # were taken waits a pass.
             money = rep.get("money") or {}
             floor = floors.get(acct, good) if acct in with_money else good
             for field in [f for f, v in money.items() if floor is None or v["at"] <= floor]:
