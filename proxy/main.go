@@ -496,6 +496,11 @@ type reqInfo struct {
 	// are kept under (sessionModelKey). A class request's are kept under its
 	// class.
 	asked string
+	// imageModel is an image hop's member model, stamped by the image kind's
+	// prepare: a wire that makes its own upstream calls for the hop (trip)
+	// reads which model to ask for here, since the class route it carries
+	// names attempt 1's member.
+	imageModel string
 
 	// Filled by wire.prepare on a TRANSLATED wire (#41), meaningless otherwise:
 	// body holds the translated request, token/account are the per-request
