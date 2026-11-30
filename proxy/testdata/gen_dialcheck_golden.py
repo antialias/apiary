@@ -501,6 +501,21 @@ case("runway never measured: unknown until the next poll",
      chk("no", reason="unknown", until=NOW + 240, basis="unknown"), request=req(5))
 case("runway's balance unread: paid, basis unknown (the refusal is the worst it costs)",
      rw_route(), "runway", runway(balance=None), chk("paid", pot=RW_POT, basis="unknown"), request=req(5))
+def shut_unread(shut_until):
+    """An api pot no poll reads, shut by a report of a refusal for money: the
+    shut lapses at its shut_until."""
+    st = runway(balance=None)
+    st["money"]["balance"].update(open=False, shut_until=shut_until)
+    return st
+case("a report's shut on a pot no poll reads: no (balance) until its shut_until",
+     rw_route(), "runway", shut_unread(NOW + 30), chk("no", reason="balance", until=NOW + 30), request=req(5))
+case("a report's shut on a pot no poll reads, topup on: still until its shut_until",
+     rw_route(), "runway", shut_unread(NOW + 30), chk("no", reason="balance", until=NOW + 30),
+     pots=TOPUP_ON, request=req(5))
+case("a report's shut at its shut_until has lapsed: paid, basis unknown",
+     rw_route(), "runway", shut_unread(NOW), chk("paid", pot=RW_POT, basis="unknown"), request=req(5))
+case("a report's shut past its shut_until has lapsed: paid, basis unknown",
+     rw_route(), "runway", shut_unread(NOW - 1), chk("paid", pot=RW_POT, basis="unknown"), request=req(5))
 case("runway on a stale reading: paid on the last balance, basis stale",
      rw_route(), "runway", runway(as_of=NOW - 2 * H), chk("paid", pot=RW_POT, basis="stale"), request=req(5))
 case("runway at a zero balance, topup off: no (balance) until paid",

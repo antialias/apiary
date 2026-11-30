@@ -7701,6 +7701,222 @@
    }
   },
   {
+   "name": "a report's shut on a pot no poll reads: no (balance) until its shut_until",
+   "route": {
+    "id": "image/runway/gpt_image_2",
+    "pay": [
+     "runway/balance"
+    ],
+    "stop_at": null,
+    "scope": "gpt_image_2"
+   },
+   "account": "runway",
+   "standing": {
+    "provider": "runway",
+    "kind": "api",
+    "as_of": 1799999940,
+    "next_poll_at": 1800000240,
+    "allowance": {
+     "open": null,
+     "windows": {}
+    },
+    "money": {
+     "balance": {
+      "open": false,
+      "balance": null,
+      "unit": "runway_credit",
+      "limits": {
+       "rolling_count:gpt_image_2": {
+        "kind": "rolling_count",
+        "scope": "gpt_image_2",
+        "used": 10.0,
+        "limit": 50.0,
+        "window_s": 86400,
+        "counts": "output"
+       }
+      },
+      "shut_until": 1800000030
+     }
+    }
+   },
+   "pots": {},
+   "ledger": null,
+   "request": {
+    "max_cost": 5,
+    "outputs": 1
+   },
+   "want": {
+    "check": "no",
+    "pot": null,
+    "reason": "balance",
+    "until": 1800000030,
+    "basis": "fresh"
+   }
+  },
+  {
+   "name": "a report's shut on a pot no poll reads, topup on: still until its shut_until",
+   "route": {
+    "id": "image/runway/gpt_image_2",
+    "pay": [
+     "runway/balance"
+    ],
+    "stop_at": null,
+    "scope": "gpt_image_2"
+   },
+   "account": "runway",
+   "standing": {
+    "provider": "runway",
+    "kind": "api",
+    "as_of": 1799999940,
+    "next_poll_at": 1800000240,
+    "allowance": {
+     "open": null,
+     "windows": {}
+    },
+    "money": {
+     "balance": {
+      "open": false,
+      "balance": null,
+      "unit": "runway_credit",
+      "limits": {
+       "rolling_count:gpt_image_2": {
+        "kind": "rolling_count",
+        "scope": "gpt_image_2",
+        "used": 10.0,
+        "limit": 50.0,
+        "window_s": 86400,
+        "counts": "output"
+       }
+      },
+      "shut_until": 1800000030
+     }
+    }
+   },
+   "pots": {
+    "runway/balance": {
+     "topup": "on"
+    }
+   },
+   "ledger": null,
+   "request": {
+    "max_cost": 5,
+    "outputs": 1
+   },
+   "want": {
+    "check": "no",
+    "pot": null,
+    "reason": "balance",
+    "until": 1800000030,
+    "basis": "fresh"
+   }
+  },
+  {
+   "name": "a report's shut at its shut_until has lapsed: paid, basis unknown",
+   "route": {
+    "id": "image/runway/gpt_image_2",
+    "pay": [
+     "runway/balance"
+    ],
+    "stop_at": null,
+    "scope": "gpt_image_2"
+   },
+   "account": "runway",
+   "standing": {
+    "provider": "runway",
+    "kind": "api",
+    "as_of": 1799999940,
+    "next_poll_at": 1800000240,
+    "allowance": {
+     "open": null,
+     "windows": {}
+    },
+    "money": {
+     "balance": {
+      "open": false,
+      "balance": null,
+      "unit": "runway_credit",
+      "limits": {
+       "rolling_count:gpt_image_2": {
+        "kind": "rolling_count",
+        "scope": "gpt_image_2",
+        "used": 10.0,
+        "limit": 50.0,
+        "window_s": 86400,
+        "counts": "output"
+       }
+      },
+      "shut_until": 1800000000
+     }
+    }
+   },
+   "pots": {},
+   "ledger": null,
+   "request": {
+    "max_cost": 5,
+    "outputs": 1
+   },
+   "want": {
+    "check": "paid",
+    "pot": "runway/balance",
+    "reason": null,
+    "until": null,
+    "basis": "unknown"
+   }
+  },
+  {
+   "name": "a report's shut past its shut_until has lapsed: paid, basis unknown",
+   "route": {
+    "id": "image/runway/gpt_image_2",
+    "pay": [
+     "runway/balance"
+    ],
+    "stop_at": null,
+    "scope": "gpt_image_2"
+   },
+   "account": "runway",
+   "standing": {
+    "provider": "runway",
+    "kind": "api",
+    "as_of": 1799999940,
+    "next_poll_at": 1800000240,
+    "allowance": {
+     "open": null,
+     "windows": {}
+    },
+    "money": {
+     "balance": {
+      "open": false,
+      "balance": null,
+      "unit": "runway_credit",
+      "limits": {
+       "rolling_count:gpt_image_2": {
+        "kind": "rolling_count",
+        "scope": "gpt_image_2",
+        "used": 10.0,
+        "limit": 50.0,
+        "window_s": 86400,
+        "counts": "output"
+       }
+      },
+      "shut_until": 1799999999
+     }
+    }
+   },
+   "pots": {},
+   "ledger": null,
+   "request": {
+    "max_cost": 5,
+    "outputs": 1
+   },
+   "want": {
+    "check": "paid",
+    "pot": "runway/balance",
+    "reason": null,
+    "until": null,
+    "basis": "unknown"
+   }
+  },
+  {
    "name": "runway on a stale reading: paid on the last balance, basis stale",
    "route": {
     "id": "image/runway/gpt_image_2",

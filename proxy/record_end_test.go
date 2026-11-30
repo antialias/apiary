@@ -229,6 +229,31 @@ func TestRecordEndUnattributedClamp(t *testing.T) {
 	}
 }
 
+// A live unpaid record holds its pot shut for as long as it lives, over a
+// brain whose own report of the pot shut has lapsed (shut_until passed): the
+// pot the record closes carries no shut_until, so the check reads it shut.
+func TestRecordEndUnpaidOutlivesALapsedShut(t *testing.T) {
+	now, _, _ := recWorld(t)
+	refuse(t, memAnth, "a", 402, nil, anthBilling402)
+	shut := false
+	reread("a", now.Add(-time.Second), func(st *acctStanding) {
+		st.Money[potCredits] = moneyPot{Open: &shut, ShutUntil: epoch(now.Add(-time.Second))}
+	})
+	*now = now.Add(time.Minute)
+	if _, ok := recOf("a", potCredits); !ok {
+		t.Fatal("the unpaid record ended inside its 30 min")
+	}
+	p := lan.standingFor("a", *now).Money[potCredits]
+	if p.Open == nil || *p.Open || p.ShutUntil != nil {
+		t.Fatalf("pot = open %v shut_until %v, want shut with no lapse", p.Open, p.ShutUntil)
+	}
+	at := unixSeconds(*now)
+	st := acctStanding{Provider: "anthropic", Kind: "api", AsOf: &at, Money: map[string]moneyPot{potCredits: p}}
+	if c := evalDialCheck(routePolicy{ID: "r", Pay: []string{"a/" + potCredits}}, "a", &st, nil, nil, 1800, at, checkRequest{}); c.Check != checkNo || c.Reason != "balance" || !c.Until.Paid {
+		t.Fatalf("check = %+v, want no (balance, until paid)", c)
+	}
+}
+
 // The owner's re-check (recheck_epoch, POST /recheck on the brain) ends every
 // record on the account older than it, attributed or not; a refusal after it
 // stands. The epoch survives the merge of an older standing.

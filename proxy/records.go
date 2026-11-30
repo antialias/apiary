@@ -759,6 +759,7 @@ func (tn *tenant) standingFor(account string, now time.Time) *acctStanding {
 			p := st.Money[limit]
 			f := false
 			p.Open = &f
+			p.ShutUntil = nil // the record holds the pot shut, not the brain's lapse of a report
 			st.Money[limit] = p
 			continue
 		}

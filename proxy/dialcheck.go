@@ -68,6 +68,10 @@ type moneyPot struct {
 	Open    *bool    `json:"open"`
 	Balance *float64 `json:"balance"`
 	Unit    *string  `json:"unit"`
+	// ShutUntil is when a shut the brain holds from a report lapses, on a
+	// pot no poll reads (nil: none, or a shut only a reading ends). The
+	// check reads the pot shut until then and not after (apiCheck).
+	ShutUntil *float64 `json:"shut_until"`
 	// Limits are the pot's own limits other than its balance, keyed by id: an
 	// api account's rolling count (Runway's daily generations per model).
 	Limits map[string]potLimit `json:"limits"`
@@ -682,7 +686,9 @@ func evalDialCheck(r routePolicy, account string, st *acctStanding, pots map[str
 //	               cost is unknown, or the pot shut: no (balance), until a
 //	               reading shows money (until_paid) with topup off, and with
 //	               on until the hourly refill: the empty reading's as_of +
-//	               topupRefillS, else the next poll once that has passed (§1.9);
+//	               topupRefillS, else the next poll once that has passed (§1.9).
+//	               A shut with a shut_until (a report on a pot no poll reads)
+//	               is no (balance) until then, and from then on no shut at all;
 //	rolling_count  used + what the request counts > limit, for a count that
 //	               binds the route's model: no (spent) until the next poll (a
 //	               rolling count names no reset);
@@ -713,9 +719,12 @@ func apiCheck(r routePolicy, account string, st *acctStanding, pots map[string]p
 	}
 	bal := pot.Balance
 	short := bal != nil && ((req.MaxCost != nil && *bal < *req.MaxCost) || (req.MaxCost == nil && *bal <= 0))
-	if (pot.Open != nil && !*pot.Open) || short {
+	shut := pot.Open != nil && !*pot.Open && (pot.ShutUntil == nil || now < *pot.ShutUntil)
+	if shut || short {
 		u := checkUntil{Paid: true}
-		if pots[potID].Topup == "on" {
+		if pot.ShutUntil != nil && !short {
+			u = checkUntil{At: *pot.ShutUntil}
+		} else if pots[potID].Topup == "on" {
 			u = checkUntil{At: *st.AsOf + topupRefillS}
 			if u.At <= now {
 				u = untilAt(st.NextPollAt)

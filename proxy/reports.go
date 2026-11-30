@@ -430,7 +430,8 @@ func (tn *tenant) apiMoneyPot(account string) string {
 // reportPotShut queues an api account's money pot as shut at `at`: its
 // provider refused a request for money. It is kept as the pot's last reading,
 // so a resync sends it again; the brain ignores it once a poll, a counted
-// ledger entry on the pot or the owner's re-check is newer. The household
+// ledger entry on the pot or the owner's re-check is newer, and on a pot no
+// poll reads once its short hold (the pot's shut_until) has passed. The household
 // doors call it from their money refusals, and recordRefusal from any unpaid
 // refusal on an api account's pot.
 func (tn *tenant) reportPotShut(account, pot string, at time.Time) {
