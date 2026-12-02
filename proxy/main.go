@@ -2888,6 +2888,11 @@ func requestHandler(proxy http.Handler) http.Handler {
 		// Unconditional: reqStartKey has to reach the ErrorHandler whether or not
 		// a decision is being traced — it is the only thing that can say how long
 		// we waited before the upstream gave up on us.
+		//
+		// The caller's service label (turn_labels.go) is read here and its
+		// header dropped, before any route clones the headers it forwards.
+		ctx = withService(ctx, serviceLabel(r.Header))
+		r.Header.Del(apiaryServiceHeader)
 		r = r.WithContext(ctx)
 		wireOpenAI := wireFromContext(ctx) == "openai"
 		// #126: which front door served this. "" for base-URL, so every log line
@@ -2955,6 +2960,7 @@ func requestHandler(proxy http.Handler) http.Handler {
 			// on the tap being armed.
 			harness := recognizeHarness(r.Header, facts.FirstSystem)
 			ctx = withHarness(ctx, harness)
+			ctx = withEntrypoint(ctx, ccEntrypoint(facts.FirstSystem))
 			if decision != nil {
 				decision.record.Harness = harness
 			}

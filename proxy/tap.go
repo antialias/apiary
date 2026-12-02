@@ -362,6 +362,13 @@ type tapTurnEvent struct {
 	Folder   string `json:"folder,omitempty"`
 	Platform string `json:"platform,omitempty"`
 	Name     string `json:"name,omitempty"`
+	// Entrypoint is Claude Code's own (cc_entrypoint: "cli", "sdk-cli" for
+	// `claude -p`), a wire fact carried for every tenant. Service is the
+	// caller's X-Apiary-Service, a caller-chosen label withheld under the
+	// metadata tap like Folder and Name (turn_labels.go). omitempty, so a
+	// turn without them is byte-identical to before they existed.
+	Entrypoint string `json:"entrypoint,omitempty"`
+	Service    string `json:"service,omitempty"`
 
 	Stream         bool `json:"stream"`
 	BodyBytes      int  `json:"body_bytes"`
@@ -605,6 +612,8 @@ func (tn *tenant) tapTurn(ctx context.Context, r *http.Request, body []byte, mod
 		Folder:          label.Folder,
 		Platform:        label.Platform,
 		Name:            label.Name,
+		Entrypoint:      entrypointFrom(ctx),
+		Service:         serviceFrom(ctx),
 		State:           "REFUSED", // no reqInfo reached ctx => short-circuited to 503
 		Stream:          s.stream,
 		BodyBytes:       len(body),
@@ -627,9 +636,10 @@ func (tn *tenant) tapTurn(ctx context.Context, r *http.Request, body []byte, mod
 	}
 	if tn.metadataOnly() {
 		// The metadata tap: the counts and ids stand, the words do not. The
-		// session's folder and name are the member's too.
+		// session's folder and name, and the service it names, are the
+		// member's too.
 		ev.Messages, ev.Content = nil, tapWithheld
-		ev.Folder, ev.Name = "", ""
+		ev.Folder, ev.Name, ev.Service = "", "", ""
 		ev.MessagesElided = 0
 	}
 

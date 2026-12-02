@@ -221,6 +221,7 @@ type e2eHit struct {
 	apiKey                      string // X-Api-Key as the upstream saw it
 	ae                          string // Accept-Encoding as the upstream saw it
 	body                        []byte
+	hdr                         http.Header // every header the upstream saw
 }
 
 func e2eToken(account string) string { return "tok-" + account }
@@ -307,7 +308,7 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 		auth := r.Header.Get("Authorization")
 		ae := r.Header.Get("Accept-Encoding")
 		env.seen <- e2eHit{auth: auth, model: extractModel(body), beta: r.Header.Get("anthropic-beta"),
-			acct: r.Header.Get("ChatGPT-Account-Id"), apiKey: r.Header.Get("X-Api-Key"), ua: r.Header.Get("User-Agent"), ae: ae, body: body}
+			acct: r.Header.Get("ChatGPT-Account-Id"), apiKey: r.Header.Get("X-Api-Key"), ua: r.Header.Get("User-Agent"), ae: ae, body: body, hdr: r.Header.Clone()}
 		env.brainMu.Lock()
 		dead := env.revoked[strings.TrimPrefix(auth, "Bearer ")]
 		env.brainMu.Unlock()
