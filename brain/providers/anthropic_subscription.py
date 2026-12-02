@@ -114,11 +114,21 @@ def _get(path, token):
         return json.loads(resp.read().decode("utf-8"))
 
 
-# What a grant is, beside its tokens: the scopes it was granted and the plan
-# behind it. Carried on the account's _creds entry and its accounts.json row only
-# once known (a grant made before they were recorded has neither), and never a
-# secret.
-_GRANT_FACTS = ("scopes", "subscription_type")
+# What a grant is, beside its tokens: the scopes it was granted, the plan
+# behind it, and when the sign-in itself ends (unix seconds). Carried on the
+# account's _creds entry and its accounts.json row only once known (a grant made
+# before they were recorded has none), and never a secret.
+_GRANT_FACTS = ("scopes", "subscription_type", "signin_expires_at")
+
+
+def _signin_ends(reply, now):
+    """When a token reply says the sign-in ends: `now` plus its
+    `refresh_token_expires_in`, or None when it doesn't say. Past it,
+    Anthropic refuses the refresh token and only a new sign-in serves."""
+    left = reply.get("refresh_token_expires_in")
+    if isinstance(left, bool) or not isinstance(left, (int, float)) or left <= 0:
+        return None
+    return round(now + left)
 
 
 def _persist_creds(t):
@@ -169,13 +179,18 @@ def _refresh(t, name, why="poll"):
     scopes = _scope_list(grant.get("scope"))
     if scopes:
         c["scopes"] = scopes  # what the grant carries now; a refresh keeps the granted set
+    ends = _signin_ends(grant, now)
+    if ends:
+        # The earlier of what the sign-in and each refresh said, as Claude Code keeps it.
+        c["signin_expires_at"] = min(c.get("signin_expires_at") or ends, ends)
     _persist_creds(t)
     old_left = max(0.0, old_exp - now) if old_tok else None
     fp = _token_fp(c["access_token"])
     _st(t).last_refresh[name] = {"at": now, "why": why,
                            "old_left_s": None if old_left is None else round(old_left), "fp": fp}
+    said = f", reply says sign-in ends {time.strftime('%Y-%m-%d %H:%M', time.localtime(ends))}" if ends else ""
     core.log(f"{name}: token refreshed ({why}) — old had {round((old_left or 0) / 60)}m left, "
-        f"new expires {time.strftime('%H:%M', time.localtime(c['expires_at']))}, fp {fp}")
+        f"new expires {time.strftime('%H:%M', time.localtime(c['expires_at']))}, fp {fp}{said}")
     return c["access_token"]
 
 
@@ -441,7 +456,8 @@ def _reauth_exchange_grant(t, grant, code):
     email, subscription_type = _profile_facts(tok.get("access_token", ""))
     if not email:
         raise ValueError("grant lacks user:profile (403 on profile) — cannot poll usage")
-    facts = {"scopes": _scope_list(tok.get("scope")), "subscription_type": subscription_type}
+    facts = {"scopes": _scope_list(tok.get("scope")), "subscription_type": subscription_type,
+             "signin_expires_at": _signin_ends(tok, time.time())}
     enrolled = _persist_anthropic_grant(t, email, rt, grant.get("mode", "reauth"),
                                         {k: v for k, v in facts.items() if v})
     # A new grant ends the account's live refusal: the refused token was the
@@ -552,10 +568,13 @@ def _anthropic_auth_status(t, now):
     /preferred): `proxy_refusal` {at, fp, matched_current}, the proxy's last
     report that Anthropic refused its copy of the token, or None; `served_at`,
     the last served request's head_at, or None (a refusal after it means the
-    proxy is still being refused); `last_refresh` {at, why}, or None."""
+    proxy is still being refused); `last_refresh` {at, why}, or None.
+    `signin_expires_at` is when the sign-in itself ends (_signin_ends), or None
+    when Anthropic hasn't said."""
     with t.refresh_lock:
         names = list(_st(t).creds)
         exp = {n: (_st(t).creds.get(n) or {}).get("expires_at") for n in names}
+        ends = {n: (_st(t).creds.get(n) or {}).get("signin_expires_at") for n in names}
         scopes = {n: (_st(t).creds.get(n) or {}).get("scopes") for n in names}
         refreshed = {n: {"at": r["at"], "why": r["why"]} for n, r in _st(t).last_refresh.items()}
     with _st(t).proxy_refusals_lock:
@@ -565,6 +584,7 @@ def _anthropic_auth_status(t, now):
     accounts = core._account_health(t, names, now)["accounts"]
     for a in accounts:
         a["token_expires_at"] = exp.get(a["name"]) or None
+        a["signin_expires_at"] = ends.get(a["name"]) or None
         a["proxy_refusal"] = refusals.get(a["name"])
         a["served_at"] = served_at.get(a["name"])
         a["last_refresh"] = refreshed.get(a["name"])

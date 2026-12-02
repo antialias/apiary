@@ -4629,6 +4629,32 @@ class TestReauthFlow(HTTPBase):
         self.assertEqual(psub._st(T).creds[ACCT_A]["refresh_token"], "fresh-rt")
         self.assertIsNone(psub._st(T).creds[ACCT_A]["access_token"])
 
+    def test_a_sign_in_records_when_it_ends_in_place_of_the_old_grants(self):
+        reset(acct(ACCT_A, 41), acct(ACCT_B, 30))
+        with T.poll_health_lock:
+            epochs = dict(T.recheck_epochs)
+        self.addCleanup(restore_recheck_epochs, epochs)
+        psub._st(T).creds[ACCT_A]["signin_expires_at"] = 1  # the old grant's, long past
+
+        def fake_urlopen(req, timeout=0):
+            if "oauth/token" in req.full_url:
+                return _Resp({"refresh_token": "fresh-rt", "access_token": "at",
+                              "refresh_token_expires_in": 30 * 86400})
+            return _Resp({"account": {"email": ACCT_A}, "organization": {}})
+
+        orig = ex.urlopen
+        ex.urlopen = fake_urlopen
+        self.addCleanup(setattr, ex, "urlopen", orig)
+        _, state = psub._reauth_begin(T, ACCT_A)
+        before = time.time()
+        code, d = self.post("/auth/anthropic/complete", {"state": state, "code": "the-code"},
+                            key="test-switch-key")
+        self.assertEqual(code, 200, d)
+        ends = psub._st(T).creds[ACCT_A]["signin_expires_at"]
+        self.assertAlmostEqual(ends, before + 30 * 86400, delta=5)
+        row = next(x for x in json.load(open(psub._st(T).file)) if x["name"] == ACCT_A)
+        self.assertEqual(row["signin_expires_at"], ends, "kept beside the tokens")
+
     def test_complete_with_unknown_state_422s(self):
         code, d = self.post("/auth/anthropic/complete", {"state": "nope", "code": "c"},
                             key="test-switch-key")
@@ -6553,6 +6579,34 @@ class TestAuthProvidersEndpoint(AuthHTTP):
         # A served event reported late does not move it back.
         self.assertEqual(post_reports(served(2, at=ref["at"] - 30))[0], [("applied", None)])
         self.assertEqual(self.anthropic_row()["served_at"], row["served_at"])
+
+    def test_rows_say_when_the_sign_in_ends_and_a_refresh_never_moves_it_later(self):
+        self.assertIsNone(self.anthropic_row()["signin_expires_at"], "not said yet")
+        replies = iter([{"access_token": "a1", "expires_in": 28800, "refresh_token_expires_in": 86400},
+                        {"access_token": "a2", "expires_in": 28800, "refresh_token_expires_in": 30 * 86400},
+                        {"access_token": "a3", "expires_in": 28800},
+                        {"access_token": "a4", "expires_in": 28800, "refresh_token_expires_in": 3600}])
+        orig = ex.urlopen
+        self.addCleanup(setattr, ex, "urlopen", orig)
+        ex.urlopen = lambda req, timeout=0: _Resp(next(replies))
+        lines = []
+        with mock.patch.object(ex, "log", lines.append):
+            before = time.time()
+            psub._refresh(T, ACCT_A)
+            first = self.anthropic_row()["signin_expires_at"]
+            self.assertAlmostEqual(first, before + 86400, delta=5)
+            self.assertIn("reply says sign-in ends", lines[-1])
+            psub._refresh(T, ACCT_A)
+            self.assertEqual(self.anthropic_row()["signin_expires_at"], first, "a later end is not taken")
+            psub._refresh(T, ACCT_A)
+            self.assertEqual(self.anthropic_row()["signin_expires_at"], first, "a reply that doesn't say keeps it")
+            self.assertNotIn("sign-in ends", lines[-1])
+            psub._refresh(T, ACCT_A)
+        last = self.anthropic_row()["signin_expires_at"]
+        self.assertAlmostEqual(last, before + 3600, delta=5)
+        on_disk = next(a for a in json.load(open(psub._st(T).file)) if a["name"] == ACCT_A)
+        self.assertEqual(on_disk["signin_expires_at"], last)
+        self.assertIsNone(self.anthropic_row(ACCT_B)["signin_expires_at"])
 
     def test_a_grant_saved_during_the_usage_check_leaves_no_refusal_and_no_wait(self):
         """The usage check runs between the refusal's record and its forced-
@@ -15982,14 +16036,19 @@ class TestForecastOnTheDocument(SizingBase):
         self.assertEqual(pref["lane:opus"], T.preferred["lanes"]["opus"]["account"])
 
     def test_the_gauges(self):
+        # One instant throughout: the burn now is a clock-only figure
+        # (PREFERRED_CLOCK_ONLY), so a gauge and a payload read a moment apart
+        # can differ in its last digit.
         history_days()
-        ex.render([T])
-        ex._forecast_run(T)
-        t = ex.render([T])
+        now = int(time.time()) + 0.5
+        with mock.patch.object(ex.time, "time", return_value=now):
+            ex.render([T])
+            ex._forecast_run(T)
+            t = ex.render([T])
+            burn = ex._preferred_payload(T)["fleet"]["proxy"]["burn"]["now"]
         L = lambda fam, **lab: [l for l in t.splitlines()  # noqa: E731
                                 if l.startswith(fam + "{") and all(f'{k}="{v}"' in l
                                                                    for k, v in lab.items())]
-        burn = ex._preferred_payload(T)["fleet"]["proxy"]["burn"]["now"]
         self.assertEqual(float(L("fleet_burn_now_api_usd_per_h", level="proxy",
                                  name="proxy")[0].split()[-1]), burn)
         self.assertEqual(len(L("fleet_forecast_dry_h", level="proxy", name="proxy")), 3)
