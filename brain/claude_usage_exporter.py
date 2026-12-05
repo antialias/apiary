@@ -7964,6 +7964,156 @@ def sizing_payload(t):
                  "accounts": accts, "burn": burn}, **extra)
 
 
+# ---- the rates (GET /rates): sizing's findings, fit to publish ----------------
+#
+# What the meters have taught sizing, for an install to show others: per
+# provider, how many reference-model list dollars one list dollar of each
+# model counts as (67 §3), with its error and the fit's counts; per plan and
+# window, what one point holds in each measured model's list dollars, across
+# the accounts on that plan, and, for a plan with a public price, what one
+# point costs in plan dollars at full use; and how well the sizes foretold
+# each next point.
+# Cut from sizing by an allow list: nothing names an account or a tenant, and
+# nothing says how much was used, how much is left, what was spent, or when,
+# finer than a day. A window counts under the plan its account reads now, and
+# only while the account's reading still has that window: samples a plan
+# change left behind stay out. Token kinds inside a model are at their
+# list-price ratios (`kinds: "list"`): the fit weighs models, not kinds.
+
+RATES_RUN = 5   # the consecutive points the accuracy's run figure spans
+# What a plan costs at its public price, by provider and the plan label its
+# account reads (the reading's plan.label), checked against the provider's own
+# page on checked_day. A plan here publishes plan dollars: its month spread as
+# 12 months over RATES_YEAR_WEEKS weeks, every point of every window used. A
+# plan not here publishes none.
+PLAN_LIST_PRICES = {
+    "anthropic": {
+        "default_claude_max_20x": {
+            "usd_month": 200.0, "checked_day": "2026-12-05",
+            "source": "https://support.claude.com/en/articles/11049744-how-much-does-the-max-plan-cost"},
+    },
+}
+RATES_YEAR_WEEKS = 52
+
+
+def _rates_price(prov, plan, period_s):
+    """A plan's price for one of its windows, or None: the table's row and
+    usd_point, the plan dollars one point of that window costs at full use."""
+    row = (PLAN_LIST_PRICES.get(prov) or {}).get(plan or "")
+    if not row:
+        return None
+    point = None
+    if period_s:
+        week_s = 7 * 86400
+        point = row["usd_month"] * 12 / RATES_YEAR_WEEKS * period_s / week_s / 100
+    return dict(row, usd_point=point)
+
+
+def _rates_day(ts):
+    """A time as its UTC day, the finest the rates say."""
+    return time.strftime("%Y-%m-%d", time.gmtime(ts)) if ts else None
+
+
+def _rates_errors(samples, rho):
+    """Each kept sample's dollars per point against the median of the
+    samples before it (66 §5's estimator, from SIZING_SAMPLES_MIN of them),
+    at the provider's weights now -> (errors, run errors): taken over
+    foretold, less 1, for each sample and for each RATES_RUN in a row."""
+    s = sorted(samples, key=lambda x: x["to"])
+    pp = [_sizing_weighted(x["usd"], x.get("by"), rho) / x["points"] for x in s]
+    one, run = [], []
+    for i in range(SIZING_SAMPLES_MIN, len(s)):
+        pred = _median(pp[:i])
+        if not pred > 0:
+            continue
+        one.append(pp[i] / pred - 1)
+        if i + RATES_RUN <= len(s):
+            part = s[i:i + RATES_RUN]
+            work = sum(_sizing_weighted(x["usd"], x.get("by"), rho) for x in part)
+            run.append(work / sum(x["points"] for x in part) / pred - 1)
+    return one, run
+
+
+def _rates_rank(vals, q):
+    """The q quantile of vals by nearest rank, or None."""
+    v = sorted(vals)
+    return v[int(round(q * (len(v) - 1)))] if v else None
+
+
+def _rates_span(samples):
+    return {"from_day": _rates_day(min((s["from"] for s in samples), default=None)),
+            "to_day": _rates_day(max((s["to"] for s in samples), default=None))}
+
+
+def rates_payload(t):
+    """GET /rates (above): {as_of, unit, kinds, prices, providers, plans,
+    rules}. Pure: marks nothing."""
+    with t.lock:
+        snap = list(t.state.values())
+    current = {}
+    for r in snap:
+        rd = r.get("reading")
+        if rd:
+            current[r["name"]] = ((rd.get("plan") or {}).get("label"),
+                                  {w: lim.get("period_s") for w, lim in _reading_windows(rd).items()})
+    accts, extra = _sizing_snapshot(t, full=True)
+    with t.sizing_lock:
+        provider_of = {a: (t.sizing["accounts"].get(a) or {}).get("provider") for a in accts}
+        rhos = {p: dict(f.get("ratios") or {}) for p, f in t.sizing["weights"].items()}
+    providers = {}
+    for prov, f in sorted(extra["weights"].items()):
+        if not f.get("reference"):
+            continue
+        views = [v for a, ad in sorted(accts.items()) if provider_of.get(a) == prov
+                 for v in ad["windows"].values()]
+        providers[prov] = dict({
+            "reference": f["reference"],
+            "models": {m: {"weight": d["ratio"], "error": d["rel_error"], "basis": d["basis"],
+                           "steps": d["steps"]} for m, d in sorted(f["models"].items())},
+            "fit": {k: f["fit"][k] for k in ("samples", "trimmed", "windows", "max_residual_points")},
+            "windows_apart": sum(1 for v in views if v["weights_disagree"])},
+            **_rates_span([s for v in views for s in v["samples"]]))
+    groups, periods = {}, {}
+    for acct, ad in sorted(accts.items()):
+        prov = provider_of.get(acct)
+        plan, wids = current.get(acct, (None, {}))
+        for wid, v in sorted(ad["windows"].items()):
+            if prov in providers and wid in wids and v["size_basis"] == "learned":
+                groups.setdefault((prov, plan or "", wid), []).append(v)
+                periods[(prov, plan or "", wid)] = wids[wid]
+    plans = []
+    for (prov, plan, wid), vs in sorted(groups.items()):
+        per_point = {}
+        for m in sorted({m for v in vs for m in v["sizes"]}):
+            vals = sorted(v["sizes"][m] / 100 for v in vs if m in v["sizes"])
+            per_point[m] = {"median": _median(vals), "low": vals[0], "high": vals[-1],
+                            "windows": len(vals)}
+        one, run = [], []
+        for v in vs:
+            o, r = _rates_errors(v["samples"], rhos.get(prov) or {})
+            one += o
+            run += r
+        samples = [s for v in vs for s in v["samples"]]
+        spreads = [v["spread"] for v in vs if v["spread"] is not None]
+        plans.append(dict({
+            "provider": prov, "plan": plan or None, "window": wid, "accounts": len(vs),
+            "samples": len(samples), "spread": _median(spreads) if spreads else None,
+            "price": _rates_price(prov, plan, periods[(prov, plan, wid)]),
+            "per_point": per_point,
+            "accuracy": None if not one else {
+                "predictions": len(one), "median_abs": _median([abs(e) for e in one]),
+                "p90_abs": _rates_rank([abs(e) for e in one], 0.9),
+                "bias": sum(one) / len(one), "run": RATES_RUN,
+                "run_median_abs": _median([abs(e) for e in run]) if run else None}},
+            **_rates_span(samples)))
+    return {"as_of": time.time(), "unit": "api_usd", "kinds": "list",
+            "prices": _prices_payload(), "providers": providers, "plans": plans,
+            "rules": {"samples_keep": SIZING_SAMPLES_KEEP, "samples_min": SIZING_SAMPLES_MIN,
+                      "agree": SIZING_AGREE, "weight_agree": SIZING_WEIGHT_AGREE,
+                      "sample_age_days": SIZING_SAMPLE_AGE_S // 86400,
+                      "year_weeks": RATES_YEAR_WEEKS, "plan_use": 1.0}}
+
+
 def _sizing_metric_lines(t):
     _line = _tenant_line(t.id)
     accts, extra = _sizing_snapshot(t, full=False)
@@ -12627,7 +12777,8 @@ def _render_tenant(t):
 
 # The requests that cannot change /preferred; every other handled request marks
 # it dirty once answered (quota-model 64 §2). "" is a tenant's root, its /metrics.
-_PURE_READS = ("/preferred", "/metrics", "", "/events", "/sizing", "/tenants", "/tenants/events")
+_PURE_READS = ("/preferred", "/metrics", "", "/events", "/sizing", "/rates", "/tenants",
+               "/tenants/events")
 _TENANT_PREFIX_RE = re.compile(r"^/t/([^/]+)(/.*)?$")
 
 
@@ -12709,6 +12860,8 @@ class Handler(BaseHTTPRequestHandler):
             self._events_stream()
         elif path == "/sizing":
             self._json(200, sizing_payload(t))
+        elif path == "/rates":
+            self._json(200, rates_payload(t))
         elif path == "/api-key":
             self._api_key(parsed)
         elif path == "/pin":

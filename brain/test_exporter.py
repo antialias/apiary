@@ -4007,7 +4007,7 @@ class TestBrainServesNoPage(HTTPBase):
 
     def test_the_read_surfaces_stay_open(self):
         reset(acct(ACCT_A, 30))
-        for path in ("/preferred", "/metrics", "/sizing"):
+        for path in ("/preferred", "/metrics", "/sizing", "/rates"):
             with self.subTest(path=path):
                 self.assertEqual(self.fetch(path)[0], 200)
 
@@ -13766,6 +13766,143 @@ class TestSizingPublication(HTTPBase, SizingBase):
         self.assertIn("/sizing", ex._PURE_READS)
         with mock.patch.object(ex, "_events_mark") as mark:
             self.get("/sizing")
+        mark.assert_not_called()
+
+
+class TestRates(HTTPBase, SizingBase):
+    """GET /rates: sizing's findings cut by an allow list, to publish."""
+
+    # Opus at a dollar a point and Fable weighing 2, as TestSizingWeights.MIX,
+    # with three more steps of the same kind so the accuracy has some to foretell.
+    STEPS = [(1, [(0.8, OPUS), (0.1, FABLE)]), (1, [(0.5, OPUS), (0.25, FABLE)]),
+             (1, [(0.2, OPUS), (0.4, FABLE)]), (1, [(0.6, OPUS), (0.2, FABLE)]),
+             (1, [(0.9, OPUS), (0.05, FABLE)]), (1, [(0.4, OPUS), (0.3, FABLE)]),
+             (1, [(0.7, OPUS), (0.15, FABLE)]), (1, [(0.3, OPUS), (0.35, FABLE)])]
+    TOP = {"as_of", "unit", "kinds", "prices", "providers", "plans", "rules"}
+    PROVIDER = {"reference", "models", "fit", "windows_apart", "from_day", "to_day"}
+    PLAN = {"provider", "plan", "window", "accounts", "samples", "spread", "price", "per_point",
+            "accuracy", "from_day", "to_day"}
+    MAX = {"usd_month": 200.0, "checked_day": "2026-12-05", "source": "https://example.com/max"}
+
+    def setUp(self):
+        SizingBase.setUp(self)
+
+    def tearDown(self):
+        SizingBase.tearDown(self)
+
+    def learn(self):
+        evs, _ = self.walk(self.STEPS)
+        self.feed(*evs)
+
+    def test_rates_carry_the_fit_and_the_sizes(self):
+        self.learn()
+        code, p = self.get("/rates")
+        self.assertEqual(code, 200)
+        self.assertEqual(set(p), self.TOP)
+        self.assertEqual((p["unit"], p["kinds"]), ("api_usd", "list"))
+        self.assertEqual(p["prices"], ex._prices_payload())
+        a = p["providers"]["anthropic"]
+        self.assertEqual(set(a), self.PROVIDER)
+        self.assertEqual(a["reference"], OPUS)
+        self.assertEqual(a["models"][FABLE]["basis"], "weighed")
+        self.assertAlmostEqual(a["models"][FABLE]["weight"], 2.0, places=6)
+        self.assertEqual(set(a["models"][FABLE]), {"weight", "error", "basis", "steps"})
+        self.assertEqual(a["fit"]["samples"], 8)
+        [plan] = [x for x in p["plans"] if x["provider"] == "anthropic"]
+        self.assertEqual(set(plan), self.PLAN)
+        self.assertEqual((plan["plan"], plan["window"], plan["accounts"], plan["samples"]),
+                         ("max", "seven_day", 1, 8))
+        self.assertAlmostEqual(plan["per_point"][OPUS]["median"], 1.0, places=6)
+        self.assertAlmostEqual(plan["per_point"][FABLE]["median"], 0.5, places=6)
+        self.assertIsNone(plan["price"])  # "max" has no row in PLAN_LIST_PRICES
+        _, s = self.get("/sizing")
+        sizes = s["accounts"][ACCT_A]["windows"]["seven_day"]["sizes"]
+        self.assertEqual({m: v["median"] for m, v in plan["per_point"].items()},
+                         {m: v / 100 for m, v in sizes.items()})
+        acc = plan["accuracy"]
+        self.assertEqual((acc["predictions"], acc["run"]), (8 - ex.SIZING_SAMPLES_MIN, ex.RATES_RUN))
+        self.assertAlmostEqual(acc["median_abs"], 0.0, places=6)
+        self.assertAlmostEqual(acc["bias"], 0.0, places=6)
+        self.assertRegex(plan["from_day"], r"^\d{4}-\d\d-\d\d$")
+
+    def test_rates_name_no_account_and_no_use(self):
+        """Every key outside the price table and the model maps is on the
+        allow list, and no account, tenant or address appears anywhere."""
+        self.learn()
+        with mock.patch.dict(ex.PLAN_LIST_PRICES, {"anthropic": {"max": self.MAX}}):
+            _, p = self.get("/rates")
+        text = json.dumps(p)
+        for secret in (ACCT_A, ACCT_B, TEST_TENANT, "@"):
+            self.assertNotIn(secret, text)
+        allowed = (self.TOP | self.PROVIDER | self.PLAN | set(p["rules"])
+                   | {"weight", "error", "basis", "steps", "samples", "trimmed", "windows",
+                      "max_residual_points", "median", "low", "high", "predictions",
+                      "median_abs", "p90_abs", "bias", "run", "run_median_abs",
+                      "usd_month", "checked_day", "source", "usd_point"})
+
+        def keys(node, path):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k == "prices" and not path:
+                        continue  # the public list prices, equal to _prices_payload() above
+                    if path and path[-1] in ("models", "per_point", "providers"):
+                        keys(v, path + ["*"])
+                        continue
+                    self.assertIn(k, allowed, "/".join(path + [k]))
+                    keys(v, path + [k])
+            elif isinstance(node, list):
+                for v in node:
+                    keys(v, path)
+
+        keys(p, [])
+
+    def test_a_priced_plan_carries_what_a_point_costs(self):
+        """A plan in PLAN_LIST_PRICES carries its row and the plan dollars one
+        point of the window costs at full use: the month as 12 over 52 weeks,
+        over the window's length, over 100 points."""
+        self.learn()
+        with mock.patch.dict(ex.PLAN_LIST_PRICES, {"anthropic": {"max": self.MAX}}):
+            _, p = self.get("/rates")
+        [plan] = [x for x in p["plans"] if x["provider"] == "anthropic"]
+        self.assertEqual({k: v for k, v in plan["price"].items() if k != "usd_point"}, self.MAX)
+        self.assertAlmostEqual(plan["price"]["usd_point"], 200.0 * 12 / 52 / 100, places=9)
+        self.assertEqual((p["rules"]["year_weeks"], p["rules"]["plan_use"]), (52, 1.0))
+
+    def test_a_shorter_window_costs_its_share_of_the_week(self):
+        self.assertIsNone(ex._rates_price("anthropic", "max", 5 * 3600))
+        with mock.patch.dict(ex.PLAN_LIST_PRICES, {"anthropic": {"max": self.MAX}}):
+            five = ex._rates_price("anthropic", "max", 5 * 3600)["usd_point"]
+            week = ex._rates_price("anthropic", "max", 7 * 86400)["usd_point"]
+            self.assertIsNone(ex._rates_price("anthropic", "max", None)["usd_point"])
+            self.assertIsNone(ex._rates_price("kimi", "max", 7 * 86400))
+        self.assertAlmostEqual(five * 7 * 24 / 5, week, places=9)
+
+    def test_a_window_the_plan_no_longer_has_stays_out(self):
+        """A plan change leaves the old window's samples in sizing; the rates
+        count a window only while the account's reading has it, under the
+        plan it reads now. The provider's weights stay, with their days."""
+        self.learn()
+        with T.lock:
+            rd = T.state[ACCT_A]["reading"]
+            rd["plan"] = {"label": "pro", "basis": "exact"}
+            for pot in rd["pots"]:
+                if pot.get("id") == ex.ALLOWANCE_POT:
+                    pot["limits"] = [lim for lim in pot["limits"] if lim.get("id") != "seven_day"]
+        _, p = self.get("/rates")
+        self.assertEqual([x for x in p["plans"] if x["provider"] == "anthropic"], [])
+        self.assertEqual(p["providers"]["anthropic"]["models"][FABLE]["basis"], "weighed")
+        self.assertIsNotNone(p["providers"]["anthropic"]["from_day"])
+
+    def test_rates_with_nothing_learned(self):
+        code, p = self.get("/rates")
+        self.assertEqual(code, 200)
+        self.assertEqual(p["plans"], [])
+        self.assertEqual({k: v["models"] for k, v in p["providers"].items()}, {})
+
+    def test_rates_is_a_pure_read(self):
+        self.assertIn("/rates", ex._PURE_READS)
+        with mock.patch.object(ex, "_events_mark") as mark:
+            self.get("/rates")
         mark.assert_not_called()
 
 
