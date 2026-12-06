@@ -16592,19 +16592,32 @@ class TestBurnImport(HTTPBase, SizingBase):
 
     def test_an_import_marks_the_document(self):
         # do_POST marks in its finally, after the reply is written, so the
-        # client may hold the reply before the mark: wait for the mark itself.
-        marked = threading.Event()
+        # client may hold the reply before the mark: wait for this request's
+        # do_POST to end. An earlier test's request may still be marking
+        # meanwhile, for the same reason: count only the marks this request makes.
+        handled = threading.Event()
         tenants = []
+        inside = threading.local()
+        real_post = ex.Handler.do_POST
+
+        def do_post(handler):
+            inside.ours = True
+            try:
+                real_post(handler)
+            finally:
+                inside.ours = False
+                handled.set()
 
         def mark(t=None):
-            tenants.append(t)
-            marked.set()
+            if getattr(inside, "ours", False):
+                tenants.append(t)
 
-        with mock.patch.object(ex, "_events_mark", mark):
+        with mock.patch.object(ex.Handler, "do_POST", do_post), \
+                mock.patch.object(ex, "_events_mark", mark):
             code, out = self.post({"proxy": [[self.cur - 5, 1.0, 1, 0, True]]})
-            self.assertTrue(marked.wait(5), "the import never marked the document")
+            self.assertTrue(handled.wait(5), "the import's request never ended")
         self.assertEqual((code, out["added"]), (200, 1))
-        self.assertEqual(tenants, [T])
+        self.assertEqual(tenants, [T], "the import marks the document once")
 
     def test_a_class_and_a_bare_lane_are_selections(self):
         with mock.patch.object(T, "classes", [{"class": "claude-frontier", "members": []}]):
