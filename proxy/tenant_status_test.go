@@ -21,7 +21,7 @@ func TestStatusHouseholdGolden(t *testing.T) {
 	perTenant := strings.Fields(`anthropic_tokens api_keys brain_reachable class_bindings class_funding
 		codex_bearers_ttl effective_account effective_by_lane injection lane_mode lane_rules lanes ledger
 		member_health preferred_account preferred_reason refusal_records reports state_by_lane tokens_cached_ttl`)
-	global := strings.Fields(`bridge_configured client_models_cache direct_providers events lane_parse_failures
+	global := strings.Fields(`client_models_cache direct_providers events lane_parse_failures
 		mode registry requests response_tap service switches uptime_seconds usage_scaling`)
 
 	top := statusTop(t, env.proxy.URL)

@@ -16887,7 +16887,8 @@ class TestNoticesCoverage(unittest.TestCase):
 
 
 class TestNoticesCycle(NoticesBase):
-    """ok -> low -> dry -> ok, each message once, and nothing on the way back."""
+    """ok -> low -> dry -> ok: one message, the ran-dry, and nothing on the
+    way back. Low is a state Scry shows, never a message."""
 
     def test_ok_low_dry_ok(self):
         H = 3600
@@ -16895,52 +16896,24 @@ class TestNoticesCycle(NoticesBase):
         self.tick(N_T0 + 12 * H, balance=800, read_at=N_T0 + 12 * H)
         rec = self.tick(N_T0 + 24 * H, balance=600, read_at=N_T0 + 24 * H)
         self.assertEqual(rec["state"], "ok", "400 a day, 600 left: more than a day")
-        self.assertEqual(self.bridge.posts, [])
         rec = self.tick(N_T0 + 36 * H, balance=380, read_at=N_T0 + 36 * H)
-        self.assertEqual((rec["state"], rec["since"], rec["warned_at"]),
-                         ("low", N_T0 + 36 * H, N_T0 + 36 * H))
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow"])
+        self.assertEqual((rec["state"], rec["since"]), ("low", N_T0 + 36 * H))
+        self.assertEqual(self.bridge.posts, [], "low sends nothing")
         pace = self.doc(balance=380)["pace"]
         self.assertEqual(pace, {"per_day": 413.33, "unit": "acme_credit", "days_left": 0.92})
-        self.tick(N_T0 + 37 * H, balance=300, read_at=N_T0 + 37 * H)
-        self.assertEqual(len(self.bridge.posts), 1, "one warning per cycle")
         rec = self.tick(N_T0 + 40 * H, balance=0, read_at=N_T0 + 40 * H, dry=True)
         self.assertEqual((rec["state"], rec["dry_sent_at"]), ("dry", N_T0 + 40 * H))
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow", "PrepaidAccountDry"])
+        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"])
         rec = self.tick(N_T0 + 41 * H, balance=5000, read_at=N_T0 + 41 * H)
-        self.assertEqual((rec["state"], rec["warned_at"], rec["end_at"]), ("ok", None, N_T0 + 41 * H))
-        self.assertEqual(len(self.bridge.posts), 2, "no it's-back message")
+        self.assertEqual((rec["state"], rec["end_at"]), ("ok", N_T0 + 41 * H))
+        self.assertEqual(len(self.bridge.posts), 1, "no it's-back message")
         doc = self.doc(balance=5000)
-        self.assertEqual([e["kind"] for e in doc["sent"]], ["low", "dry"])
+        self.assertEqual([e["kind"] for e in doc["sent"]], ["dry"])
         self.assertTrue(all(e["ok"] and e["telegram"] and e["ha"] for e in doc["sent"]))
-        labels = self.bridge.posts[1][1]["alerts"][0]["labels"]
+        labels = self.bridge.posts[0][1]["alerts"][0]["labels"]
         self.assertEqual(labels, {"alertname": "PrepaidAccountDry", "alertroute": "prepaid",
-                                  "delivery": "critical", "account": "acme"})
+                                  "delivery": "telegram", "account": "acme"})
         self.assertEqual(self.bridge.posts[0][0], BRIDGE)
-
-    def test_a_recharge_after_a_warning_is_followed_by_no_ran_dry(self):
-        H = 3600
-        for i, b in enumerate((1000, 600, 300)):
-            self.tick(N_T0 + i * 18 * H, balance=b, read_at=N_T0 + i * 18 * H)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow"])
-        rec = self.tick(N_T0 + 40 * H, balance=2000, read_at=N_T0 + 40 * H)
-        self.assertEqual((rec["state"], rec["warned_at"], rec["pending"]), ("ok", None, None))
-        for i in range(1, 30):
-            at = N_T0 + 40 * H + i * 300
-            self.tick(at, balance=2000 - i, read_at=at)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow"], "no ran-dry, no second warning")
-
-    def test_a_rise_clears_a_warning_still_due(self):
-        self.bridge.replies = [(502, {"telegram": False, "ha": False})]
-        H = 3600
-        for i, b in enumerate((1000, 600, 300)):
-            self.tick(N_T0 + i * 18 * H, balance=b, read_at=N_T0 + i * 18 * H)
-        self.assertIsNotNone(self.rec()["pending"])
-        rec = self.tick(N_T0 + 40 * H, balance=2000, read_at=N_T0 + 40 * H)
-        self.assertIsNone(rec["pending"])
-        n = len(self.bridge.posts)
-        self.tick(N_T0 + 41 * H, balance=2000, read_at=N_T0 + 41 * H)
-        self.assertEqual(len(self.bridge.posts), n, "nothing due after the rise")
 
     def test_fewer_than_24h_of_samples_warn_nothing(self):
         H = 3600
@@ -16957,8 +16930,8 @@ class TestNoticesCycle(NoticesBase):
         self.assertEqual(len(self.rec()["samples"]), 4, "one sample a day while it holds")
 
 
-class TestNoticesReminders(NoticesBase):
-    def test_a_reminder_exactly_every_24h_while_dry(self):
+class TestNoticesOnePerDry(NoticesBase):
+    def test_a_dry_that_lasts_days_is_one_message(self):
         dry_at = N_T0 + 7
         self.tick(dry_at, dry=True)
         self.assertEqual(self.rec()["dry_sent_at"], dry_at)
@@ -16966,38 +16939,17 @@ class TestNoticesReminders(NoticesBase):
         while at < dry_at + 3 * notices.DAY + 3600:
             at += 300
             self.tick(at, dry=True)
-        sent = self.doc(dry=True)["sent"]
-        self.assertEqual([(e["kind"], e["at"] - dry_at) for e in sent],
-                         [("dry", 0), ("reminder", notices.DAY), ("reminder", 2 * notices.DAY),
-                          ("reminder", 3 * notices.DAY)])
-        self.assertEqual(self.rec()["last_reminder_at"], dry_at + 3 * notices.DAY)
-        body = self.bridge.posts[1][1]["alerts"][0]
-        self.assertEqual(body["labels"]["alertname"], "PrepaidAccountDryReminder")
-        self.assertEqual(body["annotations"]["title"], "Acme still needs payment")
-        self.assertIn("Image generation stopped since Jan 15 08:00 UTC.",
-                      body["annotations"]["description"])
-
-    def test_a_brain_down_for_days_sends_one_reminder(self):
-        self.tick(N_T0, dry=True)
-        self.tick(N_T0 + 3.5 * notices.DAY, dry=True)
-        self.tick(N_T0 + 3.6 * notices.DAY, dry=True)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry", "PrepaidAccountDryReminder"])
-        self.assertEqual(self.rec()["last_reminder_at"], N_T0 + 3 * notices.DAY)
-        self.tick(N_T0 + 4 * notices.DAY, dry=True)
-        self.assertEqual(len(self.bridge.posts), 3, "the schedule holds to the ran-dry message")
-
-    def test_leaving_dry_stops_the_reminders(self):
-        self.tick(N_T0, dry=True)
-        self.tick(N_T0 + 100, dry=False, recheck_at=N_T0 + 50)
-        self.tick(N_T0 + 2 * notices.DAY, dry=False, recheck_at=N_T0 + 50)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"])
+        self.assertEqual([(e["kind"], e["at"] - dry_at) for e in self.doc(dry=True)["sent"]],
+                         [("dry", 0)], "no reminder")
+        body = self.bridge.posts[0][1]["alerts"][0]
+        self.assertEqual(body["annotations"]["title"], "Acme ran dry: needs payment")
 
 
 class TestNoticesDryRule(NoticesBase):
     """One rule of dry for every prepaid pot: a check reading no, or a shut
-    report, starts it; only money showing (a rise, a counted charge after the
-    start, the owner's re-check) ends it; and at most one ran-dry or reminder
-    message a day, however it flaps."""
+    report, starts it; only money showing ends it (a rise, the owner's
+    re-check, and on a pot no poll reads a counted charge after the start);
+    and each dry is one ran-dry message."""
     H = 3600
 
     def shut(self, at, shut_at, balance=500, read_at=None, **v):
@@ -17023,12 +16975,24 @@ class TestNoticesDryRule(NoticesBase):
         self.assertEqual(rec["state"], "ok", "the resent shut, older than the rise, starts nothing")
         self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"])
 
-    def test_a_charge_after_the_shut_ends_it(self):
+    def test_a_charge_after_the_shut_holds_on_a_polled_pot(self):
+        # A job admitted before the refusal lands its charge after it: no money.
         self.tick(N_T0, balance=500, read_at=N_T0)
-        self.shut(N_T0 + 60, N_T0 + 50, charged_at=N_T0 - 10)
-        rec = self.shut(N_T0 + 120, N_T0 + 50, charged_at=N_T0 + 40)
-        self.assertEqual(rec["state"], "dry", "a charge before the shut is no money shown")
+        self.shut(N_T0 + 60, N_T0 + 50)
         rec = self.shut(N_T0 + 180, N_T0 + 50, charged_at=N_T0 + 170)
+        self.assertEqual(rec["state"], "dry", "a charge on a polled pot ends nothing")
+        rec = self.tick(N_T0 + 240, balance=None, read_at=None, shut_at=N_T0 + 50,
+                        charged_at=N_T0 + 230)
+        self.assertEqual(rec["state"], "dry", "a pot once read is polled, its balance missing or not")
+        rec = self.shut(N_T0 + 300, N_T0 + 50, recheck_at=N_T0 + 290)
+        self.assertEqual((rec["state"], rec["end_at"]), ("ok", N_T0 + 290), "the owner's re-check")
+        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"], "no it's-back message")
+
+    def test_a_charge_after_the_shut_ends_it_on_an_unpolled_pot(self):
+        self.tick(N_T0 + 60, shut_at=N_T0 + 50, charged_at=N_T0 - 10)
+        rec = self.tick(N_T0 + 120, shut_at=N_T0 + 50, charged_at=N_T0 + 40)
+        self.assertEqual(rec["state"], "dry", "a charge before the shut is no money shown")
+        rec = self.tick(N_T0 + 180, shut_at=N_T0 + 50, charged_at=N_T0 + 170)
         self.assertEqual((rec["state"], rec["end_at"]), ("ok", N_T0 + 170))
         self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"], "no it's-back message")
 
@@ -17042,28 +17006,18 @@ class TestNoticesDryRule(NoticesBase):
         rec = self.tick(N_T0 + 400, dry=True, read_at=N_T0 + 390, recheck_at=N_T0 + 55)
         self.assertEqual(rec["state"], "dry", "a reading after it, still no money, starts a dry")
 
-    def test_a_second_dry_within_a_day_keeps_the_first_messages_schedule(self):
+    def test_each_dry_is_its_own_message_however_soon(self):
         H = self.H
-        self.tick(N_T0, balance=500, read_at=N_T0)
-        self.shut(N_T0 + 60, N_T0 + 60)
+        self.tick(N_T0 + 60, shut_at=N_T0 + 60)
         self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"])
-        rec = self.shut(N_T0 + H, N_T0 + 60, charged_at=N_T0 + H - 1)
+        rec = self.tick(N_T0 + H, shut_at=N_T0 + 60, charged_at=N_T0 + H - 1)
         self.assertEqual(rec["state"], "ok")
-        rec = self.shut(N_T0 + 5 * H, N_T0 + 5 * H)  # dry again, 5 h after the message
+        rec = self.tick(N_T0 + 5 * H, shut_at=N_T0 + 5 * H, charged_at=N_T0 + H - 1)
         self.assertEqual(rec["state"], "dry")
-        self.tick(N_T0 + 23 * H, balance=500, read_at=N_T0, shut_at=N_T0 + 5 * H)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"], "no second ran-dry")
-        rec = self.tick(N_T0 + 60 + notices.DAY, balance=500, read_at=N_T0, shut_at=N_T0 + 5 * H)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry", "PrepaidAccountDryReminder"])
-        self.assertEqual(rec["last_reminder_at"], N_T0 + 60 + notices.DAY,
-                         "the reminder 24 h after the first message")
-        # Ended, then dry again more than a day after the last message: its own ran-dry.
-        self.shut(N_T0 + 30 * H, N_T0 + 5 * H, charged_at=N_T0 + 30 * H)
-        later = N_T0 + 60 + 2 * notices.DAY + H
-        rec = self.shut(later, later)
-        self.assertEqual(rec["state"], "dry")
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry", "PrepaidAccountDryReminder",
-                                               "PrepaidAccountDry"])
+        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry", "PrepaidAccountDry"],
+                         "a new depletion 5 h after the last message is told")
+        self.tick(N_T0 + 2 * notices.DAY, shut_at=N_T0 + 5 * H, charged_at=N_T0 + H - 1)
+        self.assertEqual(len(self.bridge.posts), 2, "and only once")
 
 
 class TestNoticesRestart(NoticesBase):
@@ -17078,8 +17032,22 @@ class TestNoticesRestart(NoticesBase):
         self.assertEqual([e["kind"] for e in self.doc(dry=True)["sent"]], ["dry"])
         self.n = self.engine()
         self.tick(N_T0 + notices.DAY, dry=True)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry", "PrepaidAccountDryReminder"],
-                         "the reminder keeps the ran-dry message's schedule across a restart")
+        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"], "nothing a day later either")
+
+    def test_an_earlier_versions_file_loads_on_todays_keys(self):
+        with open(self.path, "w") as f:
+            json.dump({"version": 1, "seq": 3, "accounts": {"acme": {
+                "state": "low", "since": N_T0, "warned_at": None, "last_reminder_at": None,
+                "dry_sent_at": None, "samples": [[N_T0, 90]],
+                "sent": [{"id": "n-1-1", "at": N_T0 - 60, "kind": "low", "ok": True}],
+                "pending": {"id": "n-1-2", "kind": "low", "slot": None, "tries": 1,
+                            "words": ["t", "s", "d"], "next_at": None}}}}, f)
+        self.assertEqual(self.n.load(), 1)
+        rec = self.rec()
+        self.assertEqual(sorted(rec), sorted(notices._new_record()))
+        self.assertIsNone(rec["pending"], "a kind no longer sent is not sent")
+        self.assertEqual([e["kind"] for e in self.doc(balance=90)["sent"]], ["low"], "the ring is kept")
+        self.assertEqual(self.n.deliver(N_T0), 0)
 
     def test_an_unreadable_file_starts_empty_and_says_so(self):
         with open(self.path, "w") as f:
@@ -17198,8 +17166,7 @@ class TestNoticesQueue(NoticesBase):
     """The generic queue beside the prepaid rules: a caller's message, its
     words and labels, through the same bridge, worker, retry rule and file."""
 
-    LABELS = {"alertname": "WidgetDone", "alertroute": "widgets", "delivery": "critical",
-              "account": "acme"}
+    LABELS = {"alertname": "WidgetDone", "alertroute": "widgets", "account": "acme"}
 
     def put(self, n=None, id="w-1", at=N_T0, **over):
         labels = dict(self.LABELS, **over)
@@ -17212,7 +17179,7 @@ class TestNoticesQueue(NoticesBase):
         self.assertEqual(self.n.deliver(N_T0), 1)
         (url, body), = self.bridge.posts
         a = body["alerts"][0]
-        self.assertEqual((url, a["labels"]), (BRIDGE, self.LABELS))
+        self.assertEqual((url, a["labels"]), (BRIDGE, dict(self.LABELS, delivery="telegram")))
         self.assertEqual(a["annotations"], {"title": "Widget done", "summary": "It finished.",
                                             "description": "The widget finished."})
         q = self.n.payload({})["queued"]
@@ -17274,25 +17241,22 @@ class TestNoticesQueue(NoticesBase):
         with self.assertRaises(ValueError):
             self.put(alertroute="")
 
+    def test_a_callers_delivery_is_refused(self):
+        for tier in ("critical", "telegram"):
+            with self.subTest(tier), self.assertRaises(ValueError):
+                self.put(delivery=tier)
+        self.assertEqual((self.n.payload({})["queued"], self.n._queued["pending"]), ([], []))
+
 
 class TestNoticesWords(unittest.TestCase):
-    def test_the_class_coverage_text(self):
-        v = nview()
-        _, _, desc = notices.message("dry", "acme", v)
-        self.assertEqual(desc, "Image generation stopped. Class image still has other/model-x; "
-                               "image-acme has nothing else. Top up: https://pay.example/acme")
-        _, _, desc = notices.message("dry", "acme", nview(classes=[], serves="music generation",
-                                                          resets_at=N_T0, billing_url=None))
-        self.assertEqual(desc, "Music generation stopped. Nothing else covers it. "
-                               "Credits reset Jan 15.")
-        title, _, desc = notices.message(
-            "low", "acme", nview(balance=1240, pace={"per_day": 1100.0, "span_days": 7}))
-        self.assertEqual(title, "Acme: about a day of credit left")
-        self.assertEqual(desc, "1,240 credits left; the last 7 days spent about 1,100 a day. "
-                               "Image generation stops when it runs out; class image still has "
-                               "other/model-x; image-acme has nothing else. "
-                               "Top up: https://pay.example/acme")
-        title, _, _ = notices.message("dry", "acme", nview(name=None))
+    def test_the_ran_dry_words(self):
+        self.assertEqual(notices.message("acme", nview()),
+                         ("Acme ran dry: needs payment", "Image generation stopped.",
+                          "Top up: https://pay.example/acme"))
+        _, summary, desc = notices.message("acme", nview(serves="music generation", resets_at=N_T0,
+                                                         billing_url=None))
+        self.assertEqual((summary, desc), ("Music generation stopped.", "Credits reset Jan 15."))
+        title, _, _ = notices.message("acme", nview(name=None))
         self.assertEqual(title, "acme ran dry: needs payment", "no name: the account id")
 
 
@@ -17321,7 +17285,7 @@ class TestNoticesInTheDocument(PayBase):
 
 class TestNoticesRecharge(NoticesBase):
     """A recharge leaves more than a day's burn (or is any rise while the
-    pace is unknown); a smaller rise ends neither a warning's cycle nor a dry."""
+    pace is unknown); a smaller rise ends no dry."""
 
     def burn(self, days=3, per_day=100, start=None):
         """Samples falling per_day a day for `days` days, from start (default
@@ -17332,42 +17296,31 @@ class TestNoticesRecharge(NoticesBase):
             self.tick(at, balance=start - d * per_day, read_at=at)
         return N_T0 + days * notices.DAY
 
-    def test_a_wobble_near_zero_warns_once(self):
+    def test_a_wobble_near_zero_stays_low_and_says_nothing(self):
         t = self.burn()  # 100 a day, 90 left: low
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow"])
         for i, b in enumerate((95, 85, 92), 1):
             rec = self.tick(t + i * 3600, balance=b, read_at=t + i * 3600)
             self.assertEqual(rec["state"], "low")
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow"], "one warning")
         rec = self.tick(t + 5 * 3600, balance=1000, read_at=t + 5 * 3600)
-        self.assertEqual((rec["state"], rec["warned_at"]), ("ok", None), "a recharge ends the cycle")
+        self.assertEqual(rec["state"], "ok")
+        self.assertEqual(self.bridge.posts, [])
 
     def test_a_refund_after_a_ran_dry_ends_nothing(self):
-        t = self.burn(start=390)  # ends at 90, warned
+        t = self.burn(start=390)  # ends at 90: low
         rec = self.tick(t + 3600, balance=0, read_at=t + 3600, dry=True)
         self.assertEqual(rec["state"], "dry")
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow", "PrepaidAccountDry"])
+        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"])
         rec = self.tick(t + 7200, balance=5, read_at=t + 7200, dry=False)
         self.assertEqual(rec["state"], "dry", "a 5-credit refund is no recharge")
         self.tick(t + 3 * 3600, balance=5, read_at=t + 3 * 3600)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountLow", "PrepaidAccountDry"], "no warning")
+        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"])
 
     def test_any_rise_is_a_recharge_while_the_pace_is_unknown(self):
         self.tick(N_T0, balance=0, read_at=N_T0, dry=True)
         rec = self.tick(N_T0 + 60, balance=5, read_at=N_T0 + 60)
         self.assertEqual(rec["state"], "ok")
 
-    def test_no_warning_within_a_day_of_a_ran_dry(self):
-        t = self.burn(start=500)  # 100 a day, ends at 200: ok
-        self.tick(t + 60, balance=200, read_at=t, shut_at=t + 30)  # a shut with credits left
-        self.tick(t + 120, balance=200, read_at=t, charged_at=t + 90)  # a charge: ok again
-        rec = self.tick(t + 3600, balance=90, read_at=t + 3600)
-        self.assertEqual(rec["state"], "low")
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry"], "no warning within 24 h of it")
-        self.tick(t + 60 + notices.DAY, balance=90, read_at=t + 3600)
-        self.assertEqual(self.bridge.kinds(), ["PrepaidAccountDry", "PrepaidAccountLow"])
-
-    def test_no_warning_when_the_pot_resets_first(self):
+    def test_not_low_when_the_pot_resets_first(self):
         t = self.burn()  # 90 left at 100 a day: 0.9 days
         self.n.reset()
         self.bridge.posts.clear()

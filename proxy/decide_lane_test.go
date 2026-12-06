@@ -71,8 +71,6 @@ func withLaneState(t *testing.T, account string, lanes map[string]lanePref, rule
 	lan.lastState = map[string]routeState{}
 	lan.effMu.Unlock()
 
-	oldBridge := swapBridgeURL("") // alerts log-only in these tests
-
 	return func() {
 		lan.pref.mu.Lock()
 		lan.pref.account, lan.pref.reason, lan.pref.weekly, lan.pref.laneRules, lan.pref.lanes, lan.pref.ok = oldA, oldR, oldW, oldRules, oldLanes, oldOK
@@ -83,7 +81,6 @@ func withLaneState(t *testing.T, account string, lanes map[string]lanePref, rule
 		lan.effMu.Lock()
 		lan.lastEffective, lan.lastState = oldEff, oldState
 		lan.effMu.Unlock()
-		swapBridgeURL(oldBridge)
 	}
 }
 
@@ -474,12 +471,12 @@ func TestNoteEffectivePerLane(t *testing.T) {
 	before := st.switches
 	st.mu.Unlock()
 
-	lan.noteEffective("fable", native, "first sighting")    // no alert: no previous
-	lan.noteEffective("haiku", native, "first sighting")    // no alert: independent lane
-	lan.noteEffective("fable", other, "flip")               // ALERT: fable changed
-	lan.noteEffective("haiku", native, "steady")            // no alert: unchanged
-	lan.forceEffective("haiku", other)                      // 429 path already alerted
-	lan.noteEffective("haiku", other, "would-be duplicate") // no alert: matches forced
+	lan.noteEffective("fable", native, "first sighting")    // no switch: no previous
+	lan.noteEffective("haiku", native, "first sighting")    // no switch: independent lane
+	lan.noteEffective("fable", other, "flip")               // SWITCH: fable changed
+	lan.noteEffective("haiku", native, "steady")            // no switch: unchanged
+	lan.forceEffective("haiku", other)                      // 429 path already announced
+	lan.noteEffective("haiku", other, "would-be duplicate") // no switch: matches forced
 
 	st.mu.Lock()
 	delta := st.switches - before

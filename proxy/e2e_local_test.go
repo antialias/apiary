@@ -6,7 +6,7 @@ package main
 // session like any other class. They prove the contract: the session's member
 // model is rewritten into the body and the client's credentials are stripped;
 // an unreachable PC is a 502 naming the member, with no walk, no record and no
-// alert; llama-server's over-window refusal reaches the client as Anthropic's
+// switchover; llama-server's over-window refusal reaches the client as Anthropic's
 // "prompt is too long" 400, and any other 400 as it was sent, neither walked,
 // retried, recorded nor scored; count_tokens reaches the member under its own
 // model name; a stale claude-local-<tag> picker id is refused typed and never
@@ -183,13 +183,9 @@ func (lc *e2eLocalClass) noOtherUpstream(t *testing.T) {
 	}
 }
 
-func (lc *e2eLocalClass) noAlert(t *testing.T) {
+func (lc *e2eLocalClass) noSwitch(t *testing.T) {
 	t.Helper()
-	select {
-	case msg := <-lc.bridge:
-		t.Fatalf("a local request fired an alert: %s", msg)
-	case <-time.After(150 * time.Millisecond):
-	}
+	lc.moves.none(t)
 }
 
 // The bound member's own model is rewritten into the body, the client's
@@ -252,8 +248,8 @@ func TestE2ELocalClassBoundMemberServesItsOwnModel(t *testing.T) {
 // When llama-server is stopped the port refuses connections.
 // The client gets the proxy's 502 upstream_error naming the member; the class
 // does not walk (local is not under SWITCH_HEALTH enforce), nothing else is
-// dialled, no record is written and no alert fires.
-func TestE2ELocalClassPCOffIs502NoWalkNoAlert(t *testing.T) {
+// dialled, no record is written and no switchover is announced.
+func TestE2ELocalClassPCOffIs502NoWalkNoSwitch(t *testing.T) {
 	lc, restore := newE2ELocalClass(t)
 	defer restore()
 	lc.llama.Close() // the listener is gone: connection refused
@@ -291,7 +287,7 @@ func TestE2ELocalClassPCOffIs502NoWalkNoAlert(t *testing.T) {
 	if n := liveRecords(); n != 0 {
 		t.Fatalf("an unreachable PC wrote %d record(s)", n)
 	}
-	lc.noAlert(t)
+	lc.noSwitch(t)
 }
 
 // A 400 from the local runtime that is not the over-window refusal reaches the
@@ -321,7 +317,7 @@ func TestE2ELocalClassBadRequestPassesThrough(t *testing.T) {
 	if n := liveRecords(); n != 0 {
 		t.Fatalf("a 400 wrote %d record(s)", n)
 	}
-	lc.noAlert(t)
+	lc.noSwitch(t)
 }
 
 // A picker cache still holding a deleted claude-local-<tag> row: refused typed,

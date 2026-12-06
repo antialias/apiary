@@ -1,7 +1,6 @@
 // claude-switch-proxy — a reverse proxy in front of the Anthropic API for
 // Claude Code (via ANTHROPIC_BASE_URL) that transparently routes each request to
-// whichever of its Claude accounts has quota headroom, and fires a LOUD notification
-// the moment routing actually switches. Since #35 it can run as a network service
+// whichever of its Claude accounts has quota headroom. Since #35 it can run as a network service
 // (clients authenticate with a minted secret via ANTHROPIC_AUTH_TOKEN — see
 // SWITCH_CLIENT_SECRET below); a loopback deployment is the
 // secret-unset degenerate case.
@@ -22,12 +21,11 @@
 //     FAILED (no usable token for any account -> a loud 503, never the ambient login).
 //     The prior "degrade to passthrough" behavior silently rode whatever account you had
 //     last /login'd into — the exact bug this replaces.
-//   - When the account actually used for a request changes, it POSTs an alert to the
-//     alert receiver (SWITCH_BRIDGE_URL). TIERED (see loudWeeklyPct): a routine switchover goes to its chat channel
-//     only, because the proxy handling it is the system working and there is nothing
-//     for you to do. It escalates to a DND-bypassing critical push only on the
-//     LAST HOP — when the account we just switched TO is itself >= 80% weekly, i.e.
-//     there is nowhere left to go.
+//   - When the account actually used for a request changes, it logs the move and
+//     publishes a `switchover` event on GET /_switch/events. It sends no alert:
+//     a switchover is the system working, and telling anyone that every account
+//     has run out belongs to external monitoring, which does not depend on this
+//     process.
 //   - CLASS ROWS (#27, class.go): a registry `"type":"class"` id (claude-frontier)
 //     is bound per SESSION by the brain (/class-bind) to a member — an Anthropic
 //     lane or a direct provider — and actuated here: model rewritten to the
@@ -39,12 +37,7 @@
 //
 //	SWITCH_BRAIN_URL        e.g. http://192.0.2.10:9115 (enables brain mode)
 //	SWITCH_KEY / _FILE      shared secret for the brain's credential endpoints
-//	SWITCH_BRIDGE_URL       e.g. http://192.0.2.10:9116/alert (switchover alert)
 //	SWITCH_429_COOLDOWN     seconds a 429'd account is skipped (default 300)
-//	SWITCH_LOUD_WEEKLY_PCT  last-hop threshold for a loud alert (default 80)
-//	SWITCH_ALERT_ALWAYS_LOUD=1  every switchover pages critical (pre-tiering behaviour)
-//	SWITCH_ALERT_CRIT_COOLDOWN  seconds before a lane may page critical again (default 21600)
-//	SWITCH_ALERT_REPEAT_WINDOW  seconds an identical alert (lane + from->to) is suppressed (default 3600)
 //	SWITCH_INJECT_TOKEN_FILE  manual override: force this token on /v1 (test hook)
 //	SWITCH_LOCAL_UPSTREAM   a llama-server, provider "local" (#135; unset or "off": no provider)
 //	SWITCH_CLIENT_MODELS_CACHE  picker cache path override ("off" disables; default ~/.claude/cache/gateway-models.json)
@@ -110,26 +103,9 @@ var (
 	// under brainBase + "/t/" + id (tenant.brainURL); the index routes
 	// (/tenants) and nothing else are at the root.
 	brainBase      string
-	bridgeURL      string
 	switchKey      string
 	injectFile     string
 	forcedCooldown = 300 * time.Second // how long a 429'd account is skipped
-
-	// Switchover alert tiering. A routine switchover is the system WORKING — the
-	// proxy routed around a hot account and nothing is required of you. Paging for
-	// it would put "handled it, nothing to do" in the same DND-bypassing
-	// channel as the real "you are about to lose Claude" page, and you would learn
-	// to swipe both away. So a switchover is only LOUD when it is the LAST HOP:
-	// we're moving TO an account that is itself already >= loudWeeklyPct, i.e. the
-	// fallback we just landed on is nearly spent too.
-	//
-	// Failing QUIET is safe here: the actual emergency page does not come from this
-	// proxy at all, it comes from separate monitoring
-	// (an all-accounts-exhausted rule). So if the brain is unreachable and we can't
-	// tell how hot the destination is, staying quiet loses nothing — the page still
-	// fires from there, which doesn't depend on this process being alive.
-	loudWeeklyPct = 80.0 // switching TO an account at/above this % weekly = loud
-	alwaysLoud    = false
 
 	// Local model runtime (llama-server's Anthropic-compatible API,
 	// #135). A STATIC provider like kimi: reached only as a member of a workload
@@ -337,7 +313,7 @@ type lanePref struct {
 	Account string `json:"account"`
 	Reason  string `json:"reason"`
 	// Effective = the lane's binding utilization per account: max(overall weekly,
-	// the lane's scoped model cap). Drives per-lane alert tiering.
+	// the lane's scoped model cap).
 	Effective map[string]float64 `json:"effective"`
 }
 
@@ -936,19 +912,19 @@ func (tn *tenant) failoverRoute(routeID, lane, model, not string) (string, strin
 	return "", "", dialCheck{}, false
 }
 
-// forceEffective sets a lane's effective account WITHOUT firing a switch alert — used
-// after the Transport already fired one for a 429 failover, so the next request doesn't
-// fire a duplicate when noteEffective sees the same change.
+// forceEffective sets a lane's effective account WITHOUT announcing a switch — used
+// after the Transport already announced one for a 429 failover, so the next request
+// doesn't announce a duplicate when noteEffective sees the same change.
 func (tn *tenant) forceEffective(lane, a string) {
 	tn.effMu.Lock()
 	tn.lastEffective[lane] = a
 	tn.effMu.Unlock()
 }
 
-// noteEffective records which account served a lane's request and fires the switch
-// alert on a real change (never on the lane's first request, never to/from an empty
+// noteEffective records which account served a lane's request and announces the
+// switch on a real change (never on the lane's first request, never to/from an empty
 // account). Detection is at REQUEST time: an idle lane reports its flip on the first
-// request after it — the alert text says so.
+// request after it.
 func (tn *tenant) noteEffective(lane, effective, reason string) {
 	tn.effMu.Lock()
 	prev := tn.lastEffective[lane]
@@ -958,269 +934,16 @@ func (tn *tenant) noteEffective(lane, effective, reason string) {
 		st.mu.Lock()
 		st.switches++
 		st.mu.Unlock()
-		tn.fireSwitchAlert(lane, prev, effective, reason)
+		tn.announceSwitch(lane, prev, effective, reason)
 	}
 }
 
-// ---- switchover alert coalescing ----
-// When the shared overall-weekly component crosses the threshold, EVERY lane flips
-// within seconds of each other (as their next requests arrive) — that must reach the
-// bridge as ONE message, not a thundering herd of five. fireSwitchAlert queues; a
-// short timer flushes the batch in a single bridge POST. Every enqueue funnels
-// through gateAndEnqueue (alert_history.go), which gates dispatch on the recent
-// alert history: identical-alert repeat window + lane-scoped critical cooldown.
-var (
-	alertMu    sync.Mutex
-	alertQueue []queuedAlert
-	alertTimer *time.Timer
-	// bridgeURL is startup-written in prod, but flushSwitchAlerts reads it on a
-	// timer goroutine that Stop() cannot un-fire — so tests swapping worlds must
-	// write it under alertMu (swapBridgeURL) and cross-goroutine reads use
-	// bridgeTarget(). alertMu is a leaf lock, never held across I/O.
-	alertCoalesce = 2 * time.Second // var so tests can shrink it
-)
-
-const (
-	switchTitleRoutine = "🔀 Claude account switchover"
-	switchTitleLastHop = "🚨 Claude switched to its LAST account"
-)
-
-func (tn *tenant) fireSwitchAlert(lane, from, to, reason string) {
+func (tn *tenant) announceSwitch(lane, from, to, reason string) {
 	log.Printf("🔀 SWITCHOVER[%s %s] %s -> %s (%s)", tn.id, lane, from, to, reason)
-	pref := tn.pref
-	// The hub's only publisher (#59). Deliberately here: above the bridgeURL return so
-	// it fires with no bridge configured, and above pref.mu.RLock() so hub.mu never
-	// nests inside pref.mu. A few flips a day, off the hot path — the request-path taps
-	// are #60/#61.
+	// The hub's only publisher (#59). A few flips a day, off the hot path — the
+	// request-path taps are #60/#61. The proxy sends no alert of its own: the
+	// move is told in this log line and this event.
 	publish(tn.id, "switchover", map[string]any{"lane": lane, "from": from, "to": to, "reason": reason})
-	if bridgeTarget() == "" {
-		log.Printf("   (no SWITCH_BRIDGE_URL set — switch alert skipped)")
-		return
-	}
-	pref.mu.RLock()
-	weekly := pref.weekly
-	lanePct, laneKnown := 0.0, false
-	if lp, ok := pref.lanes[lane]; ok && lp.Effective != nil {
-		lanePct, laneKnown = lp.Effective[to]
-	}
-	pref.mu.RUnlock()
-
-	desc := fmt.Sprintf("Claude Code %s traffic moved from %s to %s. %s.", lane, from, to, reason)
-	if weekly != nil {
-		desc += fmt.Sprintf(" Weekly usage: %s=%.0f%%, %s=%.0f%%.", from, weekly[from], to, weekly[to])
-	}
-	if laneKnown {
-		desc += fmt.Sprintf(" %s-effective usage on %s: %.0f%%.", lane, to, lanePct)
-	}
-	desc += fmt.Sprintf(" (Observed at the first %s request since the flip.)", lane)
-
-	// Last hop? Tier by the LANE-EFFECTIVE utilization of the destination (its
-	// overall weekly OR its scoped model cap, whichever binds — a fable move onto an
-	// account at overall 41% but fable-cap 85% IS a last hop for fable). Fall back to
-	// overall weekly when the brain payload predates lanes; unknown => quiet, because
-	// external monitoring owns the emergency page and doesn't depend on us.
-	toPct, known := 0.0, false
-	if laneKnown {
-		toPct, known = lanePct, true
-	} else if weekly != nil {
-		toPct, known = weekly[to]
-	}
-	loud := alwaysLoud || (known && toPct >= loudWeeklyPct)
-
-	delivery, title := "telegram", switchTitleRoutine
-	if loud {
-		delivery = "critical"
-		title = switchTitleLastHop
-		desc += fmt.Sprintf(" This was the last hop for %s: %s is already at %.0f%%"+
-			" %s-effective, so there is nowhere left to switch. Downshift the model"+
-			" (Sonnet/Haiku burn a fraction of Opus/Fable) or buy extra-usage credits.",
-			lane, to, toPct, lane)
-	}
-	log.Printf("   tier=%s (lane=%s to=%s pct=%.0f%% known=%v laneKnown=%v threshold=%.0f%% alwaysLoud=%v)",
-		delivery, lane, to, toPct, known, laneKnown, loudWeeklyPct, alwaysLoud)
-
-	entry := map[string]any{
-		"status": "firing",
-		"labels": map[string]string{
-			"alertname": "ClaudeAccountSwitchover", "alertroute": "claude-usage",
-			// delivery=critical => the receiver's critical push (bypasses DND) + its chat channel.
-			// anything else => its chat channel only.
-			"delivery": delivery, "lane": lane, "from_account": from, "to_account": to,
-		},
-		"annotations": map[string]string{
-			// `title` drives the critical push title (when loud); `summary` is the body.
-			"title":       title,
-			"summary":     fmt.Sprintf("Claude Code %s traffic now using %s (was %s)", lane, to, from),
-			"description": desc,
-		},
-	}
-	rec := &alertRecord{alertname: "ClaudeAccountSwitchover", tenant: tn.id, lane: lane, from: from, to: to, tier: delivery}
-	// Demote closure for gate 1 (lane-scoped critical cooldown): map writes
-	// only — it runs under alertMu inside gateAndEnqueue.
-	demote := func(ago time.Duration) {
-		labels, _ := entry["labels"].(map[string]string)
-		ann, _ := entry["annotations"].(map[string]string)
-		labels["delivery"] = "telegram"
-		ann["title"] = switchTitleRoutine
-		ann["description"] += fmt.Sprintf(" (Demoted from critical: a critical alert for %s fired %s ago; cooldown %s.)",
-			lane, ago.Round(time.Second), alertCritCooldown)
-	}
-	// Tiering evidence for the dispatch event — the same numbers the tier=
-	// log line above prints, so the feed can answer "why this tier" without
-	// the logs. to_pct is omitted (not zeroed) when unknown.
-	tierInputs := map[string]any{"known": known, "loud_pct": loudWeeklyPct, "always_loud": alwaysLoud}
-	if known {
-		tierInputs["to_pct"] = toPct
-	}
-	out := gateAndEnqueue(rec, entry, reason, tierInputs, demote)
-	if !out.enqueued {
-		// Suppressed candidates never reach the flush, so their dispatch is
-		// published here — enqueued ones publish from flushSwitchAlerts (see
-		// alert_history.go's ordering contract).
-		publish(tn.id, "alert_dispatch", out.dispatch)
-		log.Printf("   suppressed: identical alert (lane=%s %s->%s) fired within %s", lane, from, to, alertRepeatWindow)
-		return
-	}
-	log.Printf("   enqueued tier=%s demoted=%v", rec.tier, out.demoted)
-}
-
-// bridgeTarget reads bridgeURL under alertMu; swapBridgeURL replaces it and
-// returns the old value. flushSwitchAlerts runs on a timer goroutine that
-// Stop() cannot un-fire, so tests swapping worlds must write through
-// swapBridgeURL and concurrent readers through bridgeTarget — a bare read of
-// bridgeURL is only safe before serving starts (startup wiring, log lines).
-func bridgeTarget() string {
-	alertMu.Lock()
-	defer alertMu.Unlock()
-	return bridgeURL
-}
-
-func swapBridgeURL(url string) string {
-	alertMu.Lock()
-	defer alertMu.Unlock()
-	old := bridgeURL
-	bridgeURL = url
-	return old
-}
-
-// alertFlushInFlight counts running flushSwitchAlerts goroutines. Test seam only
-// (same reasoning as respTapSettle): a coalesce timer that already fired cannot be
-// un-fired, so a test swapping alert worlds must be able to WAIT for the stale
-// flush to finish — its publish() lands in whatever ring is armed at publish time,
-// which under the race scheduler is the NEXT test's.
-var alertFlushInFlight int64
-
-func flushSwitchAlerts() {
-	atomic.AddInt64(&alertFlushInFlight, 1)
-	defer atomic.AddInt64(&alertFlushInFlight, -1)
-	alertMu.Lock()
-	batch := alertQueue
-	bridge := bridgeURL
-	alertQueue, alertTimer = nil, nil
-	alertMu.Unlock()
-	if len(batch) == 0 {
-		return
-	}
-	// Publish the batch's dispatch events HERE, not at the fire sites: the
-	// flush timer arms inside gateAndEnqueue under alertMu, so this goroutine
-	// is the only place that can guarantee every dispatch frame precedes the
-	// batch's delivery frame on the wire (alert_history.go's ordering
-	// contract). Suppressed candidates never enqueue and publish at their
-	// caller instead.
-	ids := make([]string, 0, len(batch))
-	for _, qa := range batch {
-		publish(qa.rec.tenant, "alert_dispatch", qa.dispatch)
-		ids = append(ids, qa.rec.id)
-	}
-	// delivery emits the batch's single alert_delivery event — every exit path
-	// below reports one, success or not, so the feed never has a dangling
-	// dispatched-but-unaccounted batch. bridgeStatus nil = no HTTP exchange.
-	// One batch may hold several tenants' flips: the delivery event is the
-	// proxy's, with no tenant.
-	delivery := func(bridgeStatus any, delivered, rolledBack bool, channels map[string]any) {
-		publish("", "alert_delivery", map[string]any{
-			"ids": ids, "at": time.Now().UnixMilli(), "bridge_status": bridgeStatus,
-			"delivered": delivered, "rolled_back": rolledBack, "channels": channels,
-		})
-	}
-	// rollback returns the batch's history records to oblivion: the bridge never
-	// durably saw these alerts, so they must not gate the next flip. A fire
-	// landing between the drain above and the prune here is suppressed by
-	// about-to-be-pruned records — at most one lost fire per failed batch,
-	// self-healing; do NOT "fix" by moving the prune under the drain lock.
-	rollback := func(why string) {
-		recs := make([]*alertRecord, 0, len(batch))
-		for _, qa := range batch {
-			recs = append(recs, qa.rec)
-		}
-		pruneAlertRecords(recs...)
-		log.Printf("   switchover alert history rolled back (%s) — the next flip will retry", why)
-	}
-	if bridge == "" {
-		rollback("bridge URL unset")
-		delivery(nil, false, true, nil)
-		return
-	}
-	entries := make([]map[string]any, 0, len(batch))
-	for _, qa := range batch {
-		entries = append(entries, qa.entry)
-	}
-	// The bridge takes the push title from the FIRST alert in the payload — when the
-	// batch is mixed, a critical entry must lead or the loud push gets a quiet title.
-	sort.SliceStable(entries, func(i, j int) bool {
-		li, _ := entries[i]["labels"].(map[string]string)
-		lj, _ := entries[j]["labels"].(map[string]string)
-		return li["delivery"] == "critical" && lj["delivery"] != "critical"
-	})
-	payload := map[string]any{"status": "firing", "alerts": entries}
-	b, _ := json.Marshal(payload)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", bridge, bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Printf("   switchover alert POST failed: %v", err)
-		rollback("POST error")
-		delivery(nil, false, true, nil)
-		return
-	}
-	// The bridge's JSON body carries per-channel booleans either way — a 502
-	// still says WHICH channels failed, so read before branching on status.
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	resp.Body.Close()
-	channels := parseBridgeChannels(respBody)
-	// the reference receiver returns 502 on a total delivery failure (chat channel AND
-	// critical push both down) precisely so this rollback fires — a bridge 200 now means
-	// at least one channel reached the operator (partial success counts).
-	if resp.StatusCode >= 400 {
-		rollback(fmt.Sprintf("bridge HTTP %d", resp.StatusCode))
-		delivery(resp.StatusCode, false, true, channels)
-		return
-	}
-	delivery(resp.StatusCode, true, false, channels)
-	log.Printf("   %d switch alert(s) sent (bridge HTTP %d)", len(entries), resp.StatusCode)
-}
-
-// parseBridgeChannels lifts the per-channel booleans off the bridge's JSON
-// reply ({"telegram": bool, "ha": bool|null, ...}). ha is tri-state on purpose:
-// null means no critical was in
-// the batch so the critical push was never attempted. A nil return means the body
-// was unparsable or predates the channel fields — UNKNOWN, which the feed must
-// render as absence, never as failure.
-func parseBridgeChannels(body []byte) map[string]any {
-	var r struct {
-		Telegram *bool `json:"telegram"`
-		Ha       *bool `json:"ha"`
-	}
-	if err := json.Unmarshal(body, &r); err != nil || r.Telegram == nil {
-		return nil
-	}
-	ch := map[string]any{"telegram": *r.Telegram, "ha": nil}
-	if r.Ha != nil {
-		ch["ha"] = *r.Ha
-	}
-	return ch
 }
 
 // ---- HTTP plumbing ----------------------------------------------------------
@@ -1988,7 +1711,7 @@ func (t *failoverTransport) dispatch(req *http.Request, info reqInfo) (*http.Res
 	st.mu.Lock()
 	st.switches++
 	st.mu.Unlock()
-	tn.fireSwitchAlert(info.lane, info.eff, facct, "hit a usage limit ("+ref.class+") — auto-flipped mid-request")
+	tn.announceSwitch(info.lane, info.eff, facct, "hit a usage limit ("+ref.class+") — auto-flipped mid-request")
 
 	req2 := req.Clone(withAnthDial(context.WithValue(req.Context(), servedCheckKey{}, fc), facct, body))
 	req2.Body = io.NopCloser(bytes.NewReader(body))
@@ -2095,7 +1818,6 @@ func main() {
 	flag.Parse()
 
 	brainBase = strings.TrimRight(os.Getenv("SWITCH_BRAIN_URL"), "/")
-	bridgeURL = os.Getenv("SWITCH_BRIDGE_URL")
 	switchKey = os.Getenv("SWITCH_KEY")
 	if switchKey == "" {
 		switchKey = readToken(os.Getenv("SWITCH_KEY_FILE"))
@@ -2106,29 +1828,9 @@ func main() {
 			forcedCooldown = time.Duration(n) * time.Second
 		}
 	}
-	// Escape hatch: SWITCH_ALERT_ALWAYS_LOUD=1 restores "every switchover pages
-	// critical" with no rebuild — just set it and restart.
-	if v := os.Getenv("SWITCH_ALERT_ALWAYS_LOUD"); v == "1" || strings.EqualFold(v, "true") {
-		alwaysLoud = true
-	}
 	if v := os.Getenv("SWITCH_MAX_BODY_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			maxBodyBytes = n
-		}
-	}
-	if v := os.Getenv("SWITCH_LOUD_WEEKLY_PCT"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 100 {
-			loudWeeklyPct = f
-		}
-	}
-	if v := os.Getenv("SWITCH_ALERT_CRIT_COOLDOWN"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			alertCritCooldown = time.Duration(n) * time.Second
-		}
-	}
-	if v := os.Getenv("SWITCH_ALERT_REPEAT_WINDOW"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			alertRepeatWindow = time.Duration(n) * time.Second
 		}
 	}
 	if v := strings.TrimRight(os.Getenv("ANTHROPIC_UPSTREAM"), "/"); v != "" {
@@ -2313,16 +2015,9 @@ func main() {
 	} else {
 		log.Printf("client gate: off — no SWITCH_CLIENT_SECRET; run this way only on a loopback listener")
 	}
-	log.Printf("brain=%q (index %s/tenants, one stream per tenant at %s/t/<tenant>/events, silent after %s) bridge=%v 429-cooldown=%s", brainBase, brainBase, brainBase, brainSilence, bridgeURL != "", forcedCooldown)
+	log.Printf("brain=%q (index %s/tenants, one stream per tenant at %s/t/<tenant>/events, silent after %s) 429-cooldown=%s", brainBase, brainBase, brainBase, brainSilence, forcedCooldown)
 	log.Printf("events: GET /_switch/events (SSE, epoch=%s) — ring %d frames / %d MiB, %d subscribers max, keepalive %s",
 		evEpoch, evRingSize, evRingMaxBytes>>20, evMaxSubs, evKeepalive)
-	if alwaysLoud {
-		log.Printf("switch-alerts: ALWAYS LOUD (every switchover -> critical push; damped: repeats within crit-cooldown demote to Telegram) crit-cooldown=%s repeat-window=%s",
-			alertCritCooldown, alertRepeatWindow)
-	} else {
-		log.Printf("switch-alerts: tiered — Telegram, escalating to a critical push only on the last hop (to-account >= %.0f%% weekly); crit-cooldown=%s repeat-window=%s",
-			loudWeeklyPct, alertCritCooldown, alertRepeatWindow)
-	}
 	if injectFile != "" {
 		log.Printf("MANUAL INJECT override active (fp=%s)", fp("Bearer "+readToken(injectFile)))
 	}
@@ -3261,7 +2956,6 @@ func switchHandler(w http.ResponseWriter, r *http.Request) {
 			// eventsStatus above. #77: display only, no alerting hooks.
 			"usage_scaling":       usageScalingStatus(),
 			"client_models_cache": clientCachePath,
-			"bridge_configured":   bridgeTarget() != "",
 			"requests":            st.requests,
 			"switches":            st.switches,
 			"uptime_seconds":      int(time.Since(st.started).Seconds()),

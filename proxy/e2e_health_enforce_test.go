@@ -2,7 +2,7 @@ package main
 
 // #123 e2e: SWITCH_HEALTH=enforce through the real handler stack. The healthy
 // path stays byte-identical to the E0 goldens (E19's zero-cost claim); a head
-// 500 walks WITHOUT quota marks or alerts (§5.3); an all-OPEN class answers
+// 500 walks WITHOUT quota marks or switchovers (§5.3); an all-OPEN class answers
 // §5.4's synthetic 529 without dialing anyone; a pinned class answers the
 // pinned 529 after its head fails (BL-7); and observe counts would-act (N24).
 
@@ -106,9 +106,9 @@ func TestE2EEnforceHealthyHopStaysByteIdentical(t *testing.T) {
 }
 
 // §5.3: a 500 at the head under enforce walks to the next admissible member —
-// with NO quota cooldown on the failed member and NO switchover alert (the
-// health walk is quota-mark and alert dark by design).
-func TestE2EEnforce500HeadWalksWithoutQuotaMarksOrAlerts(t *testing.T) {
+// with NO quota cooldown on the failed member and NO switchover announced (the
+// health walk is quota-mark and switchover dark by design).
+func TestE2EEnforce500HeadWalksWithoutQuotaMarksOrSwitchovers(t *testing.T) {
 	h, restore := newE2EClass(t)
 	defer restore()
 	hs := newHealthStore(defaultHealthCfg())
@@ -141,7 +141,7 @@ func TestE2EEnforce500HeadWalksWithoutQuotaMarksOrAlerts(t *testing.T) {
 	if n := wouldActOf(hs, "frontier"); n != 1 {
 		t.Fatalf("would_act = %d, want 1 (the walk acted)", n)
 	}
-	noMoreAlerts(t, h.e2eEnv)
+	h.moves.none(t)
 }
 
 // §5.4: every admissible member OPEN — the synthetic 529, minted at route
@@ -193,7 +193,7 @@ func TestE2EEnforceAllOpenAnswers529(t *testing.T) {
 	if n := wouldActOf(hs, "frontier"); n != 1 {
 		t.Fatalf("would_act = %d, want 1", n)
 	}
-	noMoreAlerts(t, h.e2eEnv)
+	h.moves.none(t)
 }
 
 // BL-7: a pinned class is never walked — its head failure answers the PINNED
@@ -228,7 +228,7 @@ func TestE2EEnforcePinnedHeadFailureAnswersPinned529(t *testing.T) {
 		t.Fatalf("a pinned failure crossed to the hosted upstream: %+v", hit)
 	default:
 	}
-	noMoreAlerts(t, h.e2eEnv)
+	h.moves.none(t)
 }
 
 func TestE2EEnforceAllOpenRolloutOffStillCallsUpstream(t *testing.T) {

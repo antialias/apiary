@@ -224,7 +224,6 @@ func TestE2EClassExhaustionHonestReplyForClaudeCode(t *testing.T) {
 		t.Fatalf("codex hits = %d, want the one cross to gpt", n)
 	}
 	h.noHostedHit(t) // kimi is not routable
-	drainClassAlerts(t, h.e2eEnv)
 
 	// --- the churn: a second request inside the window dials nobody ---------
 	resp2 := postCC(t, h.e2eEnv, "claude-frontier", "sess-1720")
@@ -250,7 +249,6 @@ func TestE2EClassExhaustionRedialsOnlyWhenTheRecordEnds(t *testing.T) {
 	assertHonest(t, postCC(t, h.e2eEnv, "claude-frontier", "sess-probe"), sc.t1, "five_hour")
 	drainAnthropicHits(h.e2eEnv)
 	drainCodexHits(h)
-	drainClassAlerts(t, h.e2eEnv)
 
 	lan.recMu.Lock()
 	for k, r := range lan.records {
@@ -284,7 +282,6 @@ func TestE2EClassExhaustionBrainRecoveryClearsRecord(t *testing.T) {
 	assertHonest(t, postCC(t, h.e2eEnv, "claude-frontier", "sess-bought"), sc.t1, "five_hour")
 	drainAnthropicHits(h.e2eEnv)
 	drainCodexHits(h)
-	drainClassAlerts(t, h.e2eEnv)
 
 	h.brainMu.Lock()
 	h.views[other] = map[string]any{"kind": "anthropic_account",

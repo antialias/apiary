@@ -1,9 +1,9 @@
 package main
 
 // End-to-end lane tests: the REAL handler stack (buildHandler -> ReverseProxy ->
-// failoverTransport) against an httptest brain, upstream, and bridge. These prove
-// the headline behavior: one proxy instance routing two model classes to two
-// accounts in the same second, per-lane switch alerts, and correctly-scoped 429
+// failoverTransport) against an httptest brain and upstream. These prove the
+// headline behavior: one proxy instance routing two model classes to two
+// accounts in the same second, per-lane switchovers, and correctly-scoped 429
 // cooldowns.
 
 import (
@@ -16,11 +16,20 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+)
+
+// Two account emails used as opaque labels. Neither is privileged — the
+// "native/home" concept is gone; the proxy always injects the chosen account's token.
+// (The names are kept only to limit churn across the test files.)
+const (
+	native = "user@example.com"
+	other  = "user+second@example.com"
 )
 
 type e2eEnv struct {
@@ -29,7 +38,7 @@ type e2eEnv struct {
 	// proxy entry dispatches its two routed paths into.
 	core     http.Handler
 	upstream *httptest.Server
-	bridge   chan []byte
+	moves    *moveLog    // the switchovers the proxy announced, read off its log
 	seen     chan e2eHit // one entry per upstream arrival
 	brainMu  sync.Mutex
 	lanes    map[string]any // mutable: tests flip lane accounts then re-fetchPreferred
@@ -283,8 +292,7 @@ func fetchPreferredSync() {
 func newE2E(t *testing.T) (*e2eEnv, func()) {
 	t.Helper()
 	env := &e2eEnv{
-		bridge: make(chan []byte, 8),
-		seen:   make(chan e2eHit, 32),
+		seen: make(chan e2eHit, 32),
 		lanes: map[string]any{
 			"fable":   map[string]any{"account": other, "reason": "fable cap hot", "effective": map[string]float64{native: 85, other: 70}},
 			"haiku":   map[string]any{"account": native, "reason": "incumbent", "effective": map[string]float64{native: 41, other: 30}},
@@ -657,18 +665,14 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 		}
 	}))
 
-	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		env.bridge <- b
-		w.WriteHeader(200)
-	}))
-
 	// install globals; snapshot the old world
 	oldUpstream, oldBrain := upstream, brainBase
-	oldKey, oldInject, oldCoalesce := switchKey, injectFile, alertCoalesce
+	oldKey, oldInject := switchKey, injectFile
 	upstream, brainBase = env.upstream.URL, brain.URL
-	oldBridge := swapBridgeURL(bridgeSrv.URL)
-	switchKey, injectFile, alertCoalesce = "e2e-key", "", 10*time.Millisecond
+	switchKey, injectFile = "e2e-key", ""
+	oldLog := log.Writer()
+	env.moves = &moveLog{out: oldLog}
+	log.SetOutput(env.moves)
 
 	lan.pref.mu.Lock()
 	oldAcct, oldReason, oldWeekly := lan.pref.account, lan.pref.reason, lan.pref.weekly
@@ -705,19 +709,10 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 	oldCodexToks := lan.codexToks
 	lan.codexToks = map[string]codexTokEntry{}
 	lan.codexTokMu.Unlock()
-	// the coalescer queue is global: a prior test's queued flips must not flush
-	// into THIS test's bridge (and vice versa on restore). Both async publishers
-	// are joined too, as evTest does: a flush already running and a response
-	// aggregator still settling publish into whatever ring is armed, which after
-	// evReset is the next test's.
-	drainAlertQueue := func() {
-		alertQuiesce(t)
-		respTapSettle()
-		alertMu.Lock()
-		alertHistory = nil // gate history is global too — same bleed hazard
-		alertMu.Unlock()
-	}
-	drainAlertQueue()
+	// A response aggregator still settling publishes into whatever ring is
+	// armed, which after evReset is the next test's: join it first, as evTest
+	// does.
+	respTapSettle()
 	// the event hub (#59) and live injection queue (#66) are package-level singletons:
 	// prior tests must not leak subscribers, replay frames, or queued work into this one.
 	evReset()
@@ -738,17 +733,16 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 	env.proxy = httptest.NewServer(gated)
 
 	restore := func() {
-		drainAlertQueue()
+		respTapSettle()
 		evReset()
 		lan.injectReset()
 		lan.stopReporterNow(context.Background())
 		env.proxy.Close()
 		env.upstream.Close()
 		brain.Close()
-		bridgeSrv.Close()
 		upstream, brainBase = oldUpstream, oldBrain
-		swapBridgeURL(oldBridge)
-		switchKey, injectFile, alertCoalesce = oldKey, oldInject, oldCoalesce
+		switchKey, injectFile = oldKey, oldInject
+		log.SetOutput(oldLog)
 		lan.pref.mu.Lock()
 		lan.pref.account, lan.pref.reason, lan.pref.weekly = oldAcct, oldReason, oldWeekly
 		lan.pref.laneRules, lan.pref.lanes, lan.pref.ok = oldRules, oldLanes, oldOK
@@ -896,8 +890,8 @@ func TestE2EOneMSuffixStrippedBeforeAnthropicLane(t *testing.T) {
 	}
 }
 
-// A brain-side lane flip surfaces as ONE per-lane alert at the lane's next request.
-func TestE2ELaneFlipFiresLaneAlert(t *testing.T) {
+// A brain-side lane flip surfaces as ONE per-lane switchover at the lane's next request.
+func TestE2ELaneFlipAnnouncesLaneSwitch(t *testing.T) {
 	env, restore := newE2E(t)
 	defer restore()
 
@@ -919,32 +913,16 @@ func TestE2ELaneFlipFiresLaneAlert(t *testing.T) {
 	env.post(t, "claude-fable-5", "CLIENT").Body.Close()
 	env.hit(t)
 
-	select {
-	case b := <-env.bridge:
-		var p struct {
-			Alerts []bridgeAlert `json:"alerts"`
-		}
-		if err := json.Unmarshal(b, &p); err != nil || len(p.Alerts) != 1 {
-			t.Fatalf("want 1 alert, got err=%v n=%d", err, len(p.Alerts))
-		}
-		a := p.Alerts[0]
-		if a.Labels["lane"] != "fable" || a.Labels["to_account"] != other {
-			t.Errorf("alert must say fable->%s, got lane=%q to=%q", other, a.Labels["lane"], a.Labels["to_account"])
-		}
-		if a.Labels["delivery"] != "telegram" {
-			t.Errorf("fable-effective 70%% on the destination is routine — want telegram, got %q",
-				a.Labels["delivery"])
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("lane flip never produced a bridge alert")
+	moves := env.moves.take(t, 1)
+	if len(moves) != 1 {
+		t.Fatalf("want 1 switchover, got %+v", moves)
+	}
+	if m := moves[0]; m.class || m.scope != "fable" || m.to != other {
+		t.Errorf("switchover must say fable->%s, got %+v", other, m)
 	}
 
-	// haiku never moved: no second alert
-	select {
-	case b := <-env.bridge:
-		t.Fatalf("unexpected extra alert: %s", b)
-	case <-time.After(150 * time.Millisecond):
-	}
+	// haiku never moved: no second switchover
+	env.moves.none(t)
 }
 
 // A 429 that rejects no window (no unified headers, generic words) is a
@@ -1152,11 +1130,7 @@ func TestE2E429ShapeRejectionPassesThroughUncooled(t *testing.T) {
 	if got := recordsOn(other); len(got) != 0 {
 		t.Fatalf("shape rejection must write no record, got %v", got)
 	}
-	select {
-	case b := <-env.bridge:
-		t.Fatalf("shape rejection must not fire a switchover alert, got %s", b)
-	case <-time.After(150 * time.Millisecond):
-	}
+	env.moves.none(t) // a shape rejection is no switchover
 }
 
 // capturedFable429 arms the fake upstream with a captured Fable 429 for
@@ -1213,7 +1187,98 @@ func captureLogSync(t *testing.T) *syncBuf {
 	t.Helper()
 	buf := &syncBuf{}
 	old := log.Writer()
+	if ml, ok := old.(*moveLog); ok {
+		// Under newE2E: keep reading switchovers, and send the text here.
+		prev := ml.setOut(buf)
+		t.Cleanup(func() { ml.setOut(prev) })
+		return buf
+	}
 	log.SetOutput(buf)
 	t.Cleanup(func() { log.SetOutput(old) })
 	return buf
+}
+
+// switchMove is one switchover the proxy announced (announceSwitch,
+// announceClassSwitch), read off its log line: the proxy sends no alert, so
+// the log line is where a move is told.
+type switchMove struct {
+	class  bool   // a class member move; false = an account move on a lane
+	scope  string // the class, or the lane
+	from   string
+	to     string
+	reason string
+}
+
+var (
+	accountMoveLine = regexp.MustCompile(`🔀 SWITCHOVER\[\S+ (\S+)\] (\S+) -> (\S+) \((.*)\)$`)
+	classMoveLine   = regexp.MustCompile(`🔀 CLASS SWITCHOVER\[(\S+)\] sess=\S+ (\S+) -> (\S+) \((.*)\)$`)
+)
+
+// moveLog is newE2E's log writer: it passes every line on and keeps the
+// switchovers, for the tests to read in order.
+type moveLog struct {
+	mu    sync.Mutex
+	out   io.Writer
+	moves []switchMove
+	read  int // moves before this index have been taken
+}
+
+func (m *moveLog) Write(p []byte) (int, error) {
+	line := strings.TrimRight(string(p), "\n")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g := classMoveLine.FindStringSubmatch(line); g != nil {
+		m.moves = append(m.moves, switchMove{class: true, scope: g[1], from: g[2], to: g[3], reason: g[4]})
+	} else if g := accountMoveLine.FindStringSubmatch(line); g != nil {
+		m.moves = append(m.moves, switchMove{scope: g[1], from: g[2], to: g[3], reason: g[4]})
+	}
+	return m.out.Write(p)
+}
+
+func (m *moveLog) setOut(w io.Writer) io.Writer {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old := m.out
+	m.out = w
+	return old
+}
+
+// take returns every move not yet taken once there are at least n, waiting up
+// to 3 s for them.
+func (m *moveLog) take(t *testing.T, n int) []switchMove {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m.mu.Lock()
+		if len(m.moves)-m.read >= n {
+			out := append([]switchMove(nil), m.moves[m.read:]...)
+			m.read = len(m.moves)
+			m.mu.Unlock()
+			return out
+		}
+		got := append([]switchMove(nil), m.moves[m.read:]...)
+		m.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d switchover(s) announced: %+v", len(got), n, got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// none fails if a move not yet taken arrives within 150 ms.
+func (m *moveLog) none(t *testing.T) {
+	t.Helper()
+	time.Sleep(150 * time.Millisecond)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.moves) > m.read {
+		t.Fatalf("unexpected switchover(s): %+v", m.moves[m.read:])
+	}
+}
+
+// skip takes whatever moves there are without asserting on them.
+func (m *moveLog) skip() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.read = len(m.moves)
 }

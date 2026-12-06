@@ -221,14 +221,14 @@ func TestE2EClassCodexPool429SwapsAccountMidRequest(t *testing.T) {
 	if why := classMemberDialable(t, "frontier", "gpt/gpt-5.6"); why != "" {
 		t.Fatalf("the pool absorbed the 429 — the MEMBER must stay dialable, got %q", why)
 	}
-	alerts := classAlerts(t, h.e2eEnv)
-	if len(alerts) != 1 {
-		t.Fatalf("alerts = %d, want exactly the pool-swap alert", len(alerts))
+	moves := h.moves.take(t, 1)
+	if len(moves) != 1 {
+		t.Fatalf("switchovers = %+v, want exactly the pool swap", moves)
 	}
-	if from, to := alerts[0].Labels["from_account"], alerts[0].Labels["to_account"]; !strings.Contains(from, "@gpt-a") || !strings.Contains(to, "@gpt-b") {
-		t.Fatalf("alert %s -> %s, want the @account-labelled member ids", from, to)
+	if from, to := moves[0].from, moves[0].to; !strings.Contains(from, "@gpt-a") || !strings.Contains(to, "@gpt-b") {
+		t.Fatalf("switchover %s -> %s, want the @account-labelled member ids", from, to)
 	}
-	noMoreAlerts(t, h.e2eEnv)
+	h.moves.none(t)
 
 	// Request-time detour: the next request actuates straight onto gpt-b.
 	resp2 := h.postSess(t, "claude-frontier", "CLIENT", "sess-pool-swap")
@@ -280,9 +280,8 @@ func TestE2EClassCodexPoolExhaustedCrossesMember(t *testing.T) {
 	if why := classMemberDialable(t, "frontier", "gpt/gpt-5.6"); why != "" {
 		t.Fatalf("throttles must not refuse the member, got %q", why)
 	}
-	alerts := classAlertsN(t, h.e2eEnv, 2) // one flush or two — only delivery is the contract
-	if len(alerts) != 2 {
-		t.Fatalf("alerts = %d, want the pool swap + the member cross", len(alerts))
+	if moves := h.moves.take(t, 2); len(moves) != 2 {
+		t.Fatalf("switchovers = %+v, want the pool swap + the member cross", moves)
 	}
 	h.noAnthropicLeak(t)
 }

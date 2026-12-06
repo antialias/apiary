@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
 // providerOnlyShape rebuilds the fixture class as a provider-only helpdesk: gpt P1 and
@@ -105,7 +104,6 @@ func TestE2EClassQuotaExhaustedRefusesWithoutDialing(t *testing.T) {
 	if rec, _ := lan.spentRecordOf("gpt", nowFn()); rec.resets.IsZero() {
 		t.Error("gpt sent a resets_at; dropping it means we invent a wait we were told")
 	}
-	drainClassAlerts(t, h.e2eEnv)
 
 	// --- request 2: same session, nobody left to bet on --------------------
 	resp2 := h.postSess(t, "claude-frontier", "CLIENT", "sess-quota")
@@ -176,7 +174,6 @@ func TestE2EClassQuotaRefusalNeedsEveryMemberSpent(t *testing.T) {
 	if _, ok := lan.spentRecordOf("gpt", nowFn()); ok {
 		t.Fatal(`an ambiguous "rate limited" was recorded as a budget refusal; that would refuse traffic a retry could have served`)
 	}
-	drainClassAlerts(t, h.e2eEnv)
 
 	// gpt's throttle does not even need to lapse: it deranks, never refuses.
 	// The upstream is healthy again. kimi is still spent for hours.
@@ -199,20 +196,5 @@ func TestE2EClassQuotaRefusalNeedsEveryMemberSpent(t *testing.T) {
 	case hit := <-h.hosted:
 		t.Fatalf("dialed the member we were told is out of budget: %+v", hit)
 	default:
-	}
-}
-
-// drainClassAlerts takes whatever the coalescer has flushed without asserting a
-// count — these tests are about the refusal, and the switchover alerts raised by
-// the setup walk are someone else's assertion.
-func drainClassAlerts(t *testing.T, env *e2eEnv) {
-	t.Helper()
-	deadline := time.After(250 * time.Millisecond)
-	for {
-		select {
-		case <-env.bridge:
-		case <-deadline:
-			return
-		}
 	}
 }

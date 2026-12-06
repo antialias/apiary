@@ -49,14 +49,9 @@ func evTest(t *testing.T) {
 	keep, write, grace := evKeepalive, evWriteTimeout, evReplayGrace
 	evReset()
 	t.Cleanup(func() {
-		// Two async publishers read these tunables from their own goroutines:
-		// respTap aggregators, and an armed alert coalesce flush — a test can
-		// observe the flush's dispatch frames and finish while the delivery
-		// publish is still ahead of that goroutine. evTest arms AFTER
-		// swapAlertTestWorld, so this cleanup runs BEFORE that fixture's own
-		// quiesce (LIFO); join both publishers here, before restoring what they
-		// read. Instant when neither ran.
-		alertQuiesce(t)
+		// respTap aggregators read these tunables from their own goroutines:
+		// join them here, before restoring what they read. Instant when none
+		// ran.
 		respTapSettle()
 		evRingSize, evRingMaxBytes, evMaxEventBytes = ring, maxBytes, maxEvent
 		evChanSize, evMaxSubs, evRetryHintMS = chanSize, maxSubs, retry

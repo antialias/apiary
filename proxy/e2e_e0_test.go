@@ -135,8 +135,8 @@ func TestE0QuotaWalkByteIdentical(t *testing.T) {
 		t.Fatalf("client bytes drifted:\n got %q\nwant %q", b, wantIn)
 	}
 
-	// two moves, two alerts (drained so the coalescer never outlives restore)
-	classAlertsN(t, h.e2eEnv, 2)
+	// two moves, two switchovers announced
+	h.moves.take(t, 2)
 }
 
 // (E0-4) Every rung refuses: the client receives the LAST refusal intact —
@@ -164,5 +164,5 @@ func TestE0AllRungsRefusedSurfacesLastRefusalIntact(t *testing.T) {
 		t.Fatalf("client must see kimi's refusal verbatim:\n got %q\nwant %q", b, want)
 	}
 	h.noCodexLeak(t)
-	classAlertsN(t, h.e2eEnv, 2)
+	h.moves.take(t, 2)
 }

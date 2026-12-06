@@ -37,9 +37,9 @@ import (
 	"time"
 )
 
-// Tunables are source vars, not env vars, following alertCoalesce (main.go) — tests
-// shrink them. There is deliberately no hub-level kill switch: the hub is passive (at
-// rest eventsArmed() is two atomic loads), the risk lives entirely with publishers, and
+// Tunables are source vars, not env vars, so tests can shrink them. There is
+// deliberately no hub-level kill switch: the hub is passive (at rest
+// eventsArmed() is two atomic loads), the risk lives entirely with publishers, and
 // a SWITCH_EVENTS=off would be the lever you reach for in an incident and the wrong one
 // — it disables the observability you most want while the incident is happening.
 //
@@ -113,8 +113,7 @@ type evEnvelope struct {
 	TS   string `json:"ts"`
 	Type string `json:"type"`
 	// Tenant is the member the event is about (MEMBERS-PLAN 1b): "" for the
-	// proxy's own events (an alert batch's delivery, the inject queue's
-	// resets). Readers that follow one tenant filter on it.
+	// proxy's own events (the inject queue's resets). Readers that follow one tenant filter on it.
 	Tenant string `json:"tenant,omitempty"`
 	Data   any    `json:"data"`
 }
@@ -122,7 +121,7 @@ type evEnvelope struct {
 // The hub is a package-level singleton, sibling to `st`. Required, not stylistic:
 // buildHandler() is called by main() AND by every e2e test (and again mid-test by
 // rebuildProxy), so a per-handler hub would orphan live subscribers on rebuild and,
-// worse, disconnect publishers — fireSwitchAlert has no handle on a hub object.
+// worse, disconnect publishers — announceSwitch has no handle on a hub object.
 var hub = &evHub{subs: map[int64]*evSub{}, floor: 1}
 
 // evEpoch qualifies every event id so ids cannot be misread across a restart. Without

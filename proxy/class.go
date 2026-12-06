@@ -34,9 +34,9 @@ package main
 //     the brain owns proactive placement (#26's drift-up rationing), and the
 //     bind cache is never mutated locally.
 //
-// Class switch alerts are per-(class, session), fired on a bind change or a
+// Class switches are announced per (class, session), on a bind change or a
 // mid-request cross — never via noteEffective under a shared class key (two
-// sessions bound to different members would alert-storm on every interleave).
+// sessions bound to different members would flap it on every interleave).
 
 import (
 	"bytes"
@@ -200,7 +200,7 @@ type classRoute struct {
 	unavail *unavailable
 
 	// bindReason is the brain's own words for WHY this session is bound where it
-	// is ("forced down: quota", a pin, drift-up) — the sentence fireClassAlert
+	// is ("forced down: quota", a pin, drift-up) — the sentence announceClassSwitch
 	// already logs, carried onto the transcript so a flip explains itself where
 	// it is read (#86). Set ONLY when attempt 1 landed on the BOUND member: a
 	// detour is explained by the detour, and attaching the binding's reason to a
@@ -436,7 +436,7 @@ func (tn *tenant) bindClassMember(class, session string) (classMemberPref, strin
 		st.mu.Lock()
 		st.switches++
 		st.mu.Unlock()
-		tn.fireClassAlert(class, session, prev.member.ID, d.Member.ID, d.Reason)
+		tn.announceClassSwitch(class, session, prev.member.ID, d.Member.ID, d.Reason)
 	}
 	return d.Member, d.Reason, stateRouted, "", nil
 }
@@ -872,55 +872,11 @@ func (tn *tenant) memberDialable(m classMemberPref, now time.Time) string {
 	return ""
 }
 
-// fireClassAlert announces one SESSION's class-member move (bind change or
-// mid-request 429 cross). Deliberately not fireSwitchAlert: its weekly/lane
-// tiering is keyed by account emails and would render garbage for member ids.
-// Telegram-tier for v1 — external monitoring owns the emergency page. History gating
-// still applies: the dedup key is (class, from→to) — the session id is
-// deliberately EXCLUDED, so two sessions flap-flopping the same member pair
-// read as ONE alert stream and gate 2 suppresses the repeats.
-// classAlertQuiet reports whether a class switchover to or from a member or
-// account (its id, or an id with it as one "/" segment) sends no alert: one
-// that is often away by design, for which a switchover is the ordinary
-// route. An edition may set it; by default every switchover alerts.
-var classAlertQuiet = func(id string) bool { return false }
-
-func (tn *tenant) fireClassAlert(class, session, from, to, reason string) {
+// announceClassSwitch logs one SESSION's class-member move (bind change or
+// mid-request cross). It sends no alert: a move is the system working, and
+// it is told in this log line and in the session's turns (walked, hop_kind).
+func (tn *tenant) announceClassSwitch(class, session, from, to, reason string) {
 	log.Printf("🔀 CLASS SWITCHOVER[%s] sess=%s %s -> %s (%s)", class, fpSess(session), from, to, reason)
-	if classAlertQuiet(from) || classAlertQuiet(to) {
-		// A member whose closing is routine (classAlertQuiet) pages no one
-		// on a switchover to or from it. The log line above records it.
-		return
-	}
-	if bridgeTarget() == "" {
-		log.Printf("   (no SWITCH_BRIDGE_URL set — class switch alert skipped)")
-		return
-	}
-	entry := map[string]any{
-		"status": "firing",
-		"labels": map[string]string{
-			"alertname": "ClaudeClassSwitchover", "alertroute": "claude-usage",
-			"delivery": "telegram", "lane": "class:" + class,
-			"from_account": from, "to_account": to,
-		},
-		"annotations": map[string]string{
-			"title":   "🔀 Claude class switchover",
-			"summary": fmt.Sprintf("%s session %s now using %s (was %s)", class, fpSess(session), to, from),
-			"description": fmt.Sprintf("Class %s session %s moved from %s to %s. %s. "+
-				"(Observed at this session's first class request since the move.)",
-				class, fpSess(session), from, to, reason),
-		},
-	}
-	// nil demote closure: class alerts are always telegram-tier, so gate 1
-	// (critical cooldown) can never fire for them — only gate 2 dedup applies.
-	// nil tierInputs for the same reason: there is no tiering decision to show.
-	rec := &alertRecord{alertname: "ClaudeClassSwitchover", tenant: tn.id, lane: "class:" + class, from: from, to: to, tier: "telegram"}
-	if out := gateAndEnqueue(rec, entry, reason, nil, nil); !out.enqueued {
-		// Suppressed dispatches publish at the caller; enqueued ones publish
-		// from flushSwitchAlerts (see alert_history.go's ordering contract).
-		publish(tn.id, "alert_dispatch", out.dispatch)
-		log.Printf("   suppressed: identical class alert (class=%s %s->%s) fired within %s", class, from, to, alertRepeatWindow)
-	}
 }
 
 // memberEff labels a provider member's served hop, mirroring the anthropic
@@ -1239,7 +1195,7 @@ func (tn *tenant) actuateClassMember(class string, m classMemberPref, bindState 
 		}
 		// The member IS lane traffic on its own route: the lane's pick while
 		// the member's check admits it, else the route's next account, sharing
-		// the lane's bookkeeping and alerts.
+		// the lane's bookkeeping and switch announcements.
 		d := tn.anthropicMemberDial(m, strings.HasSuffix(inPath, "/count_tokens"), readmit)
 		tn.noteState(m.Lane, d.state)
 		if d.unactuated != "" {
@@ -1418,7 +1374,7 @@ func (t *failoverTransport) classRoundTripInner(req *http.Request, info reqInfo)
 		// §2.2 row 18: the stalled hop's account is `no` now — walk the rest,
 		// on the quota axis (the check, not health, turned it away).
 		before := cc.served.snapshot().attempts
-		resp, err, _ = t.walkRungs(req, info, nil, refusal{}, walkOpt{markQuota: true, alert: true,
+		resp, err, _ = t.walkRungs(req, info, nil, refusal{}, walkOpt{markQuota: true, announce: true,
 			cause: "first-event resend refused — mid-request member failover"})
 		if tn.health != nil && cc.served.snapshot().attempts > before {
 			cc.walked = "quota"
@@ -1459,7 +1415,7 @@ func (t *failoverTransport) classRoundTripInner(req *http.Request, info reqInfo)
 		cc.quotaNote = captureNoteWalk(cc.member.ID, resp)
 		cc.quotaNote.shapeRejected = out.refusal.class == refWrongMember
 	}
-	resp, err, exhausted := t.walkRungs(req, info, resp, out.refusal, walkOpt{markQuota: true, alert: true})
+	resp, err, exhausted := t.walkRungs(req, info, resp, out.refusal, walkOpt{markQuota: true, announce: true})
 	if tn.health != nil && cc.served.snapshot().attempts > before {
 		cc.walked = "quota"
 	}
@@ -1487,12 +1443,12 @@ func (t *failoverTransport) classRoundTripInner(req *http.Request, info reqInfo)
 
 // walkOpt selects the walk's caller-visible behaviour (degraded-failover spec
 // §5.3). The quota ladder — today's only caller — passes {markQuota: true,
-// alert: true}; the health detour (#123) will pass its own cause and
+// announce: true}; the health detour (#123) will pass its own cause and
 // pre-ranked candidates with both flags false.
 type walkOpt struct {
 	cause      string   // crossReason seed; "" derives it from the refusal in hand (the quota rule)
 	markQuota  bool     // write each refusal to the record store as the walk moves
-	alert      bool     // fire the switch/class alerts for each move
+	announce   bool     // log (and, for an account swap, publish) each move as a switchover
 	candidates []ranked // explicit rung order; nil = rank at walk time (the quota rule)
 	health     bool     // §5.3 continuation: classify each rung — detour/walk_quota passes on, anything else serves; resp may be nil (transport head failure)
 	skipSwaps  bool     // "both" (§5.3): the serving member is the quota walk's landing, not cc.member — the same-member swap arms would act on the wrong member
@@ -1558,8 +1514,8 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 			st.mu.Lock()
 			st.switches++
 			st.mu.Unlock()
-			if opt.alert {
-				tn.fireSwitchAlert(cc.member.Lane, info.eff, facct, "hit a usage limit ("+ref.class+") — auto-flipped mid-request")
+			if opt.announce {
+				tn.announceSwitch(cc.member.Lane, info.eff, facct, "hit a usage limit ("+ref.class+") — auto-flipped mid-request")
 			}
 			resp.Body.Close()
 			req2 := req.Clone(withAnthDial(context.WithValue(req.Context(), servedCheckKey{}, fc), facct, body))
@@ -1599,8 +1555,8 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 					st.mu.Lock()
 					st.switches++
 					st.mu.Unlock()
-					if opt.alert {
-						tn.fireClassAlert(cc.class, cc.session, info.eff, eff2,
+					if opt.announce {
+						tn.announceClassSwitch(cc.class, cc.session, info.eff, eff2,
 							"429 — mid-request pool account failover")
 					}
 					if resp != nil {
@@ -1683,8 +1639,8 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 		st.mu.Lock()
 		st.switches++
 		st.mu.Unlock()
-		if opt.alert {
-			tn.fireClassAlert(cc.class, cc.session, from, next.ID, crossReason)
+		if opt.announce {
+			tn.announceClassSwitch(cc.class, cc.session, from, next.ID, crossReason)
 		}
 		translated := false
 		lane := next.Lane
@@ -1730,7 +1686,7 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 	return resp, err, true // every rung refused (or nothing to cross to) — surface the last refusal intact
 }
 
-// refusalCross is the cross alert's reason for a refusal the walk moves on
+// refusalCross is the cross announcement's reason for a refusal the walk moves on
 // from: its status and its class (§2.6).
 func refusalCross(resp *http.Response, ref refusal) string {
 	if ref.class == refWrongMember {
@@ -2229,7 +2185,7 @@ func (tn *tenant) healthReqIDOf(decisionID []string) string {
 // (ladder=detour) under enforce. Admissibility ≤1 rides the failure untouched
 // (E13, R-27); a pinned hop is never walked — §5.6's same-member budget is
 // zero, so the pin goes straight to §5.4's pinned 529 (BL-7); otherwise the
-// remaining candidates are walked with quota marks and alerts OFF, and
+// remaining candidates are walked with quota marks and announcements OFF, and
 // exhaustion mints §5.4's 529 rather than handing back the last refusal.
 func (t *failoverTransport) healthWalk(req *http.Request, info reqInfo, resp *http.Response,
 	origErr error, cause string, afterQuota bool) (*http.Response, error) {

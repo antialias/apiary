@@ -1,6 +1,6 @@
 # Privacy
 
-*For members of the hive at apiary.wtf. Plain words, no fine print. Last changed 2026-11-19.*
+*For members of the hive at apiary.wtf. Plain words, no fine print. Last changed 2026-12-06.*
 
 Apiary sits between your coding agent and your AI accounts. Everything your
 agent sends flies through it. So you deserve a straight answer to two
@@ -71,8 +71,7 @@ are in [Apiary's public code](https://github.com/antialias/apiary).
   server could unlock them. Connect accounts you're happy to trust the
   operator with.
 - **Your AI accounts' emails show up for the operator.** They're in the
-  server's logs and usage charts. If one of your accounts stops working, the
-  operator gets an alert naming it.
+  server's logs and usage charts.
 - **Your agent's session id passes through.** Apiary reads it to keep a
   session on one account. The trip log keeps its first 8 characters, and the
   server's logs a few more. To tell your conversations apart, it also keeps a

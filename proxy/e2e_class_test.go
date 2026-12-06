@@ -89,62 +89,6 @@ func (h *e2eHosted) serveMember(t *testing.T, memberID string, ratio float64) {
 	fetchPreferredSync()
 }
 
-// classAlerts drains one coalesced bridge flush and returns its alerts.
-func classAlerts(t *testing.T, env *e2eEnv) []bridgeAlert {
-	t.Helper()
-	select {
-	case b := <-env.bridge:
-		var p struct {
-			Alerts []bridgeAlert `json:"alerts"`
-		}
-		if err := json.Unmarshal(b, &p); err != nil {
-			t.Fatalf("bridge payload not JSON: %v", err)
-		}
-		return p.Alerts
-	case <-time.After(3 * time.Second):
-		t.Fatal("no bridge flush arrived")
-		return nil
-	}
-}
-
-// classAlertsN collects alerts until n of them have arrived, across however many
-// bridge flushes it takes.
-//
-// The coalescer batches on a timer (shrunk to milliseconds in these tests), so two
-// alerts raised microseconds apart USUALLY share one flush — but "usually" is a
-// scheduler bet, and on a loaded CI agent the timer fires between them and splits
-// the batch. What the tests actually mean to assert is that both alerts reach the
-// bridge, not that a race went their way.
-func classAlertsN(t *testing.T, env *e2eEnv, n int) []bridgeAlert {
-	t.Helper()
-	var out []bridgeAlert
-	deadline := time.After(3 * time.Second)
-	for len(out) < n {
-		select {
-		case b := <-env.bridge:
-			var p struct {
-				Alerts []bridgeAlert `json:"alerts"`
-			}
-			if err := json.Unmarshal(b, &p); err != nil {
-				t.Fatalf("bridge payload not JSON: %v", err)
-			}
-			out = append(out, p.Alerts...)
-		case <-deadline:
-			t.Fatalf("only %d of %d alert(s) reached the bridge: %v", len(out), n, out)
-		}
-	}
-	return out
-}
-
-func noMoreAlerts(t *testing.T, env *e2eEnv) {
-	t.Helper()
-	select {
-	case b := <-env.bridge:
-		t.Fatalf("unexpected extra alert flush: %s", b)
-	case <-time.After(150 * time.Millisecond):
-	}
-}
-
 // (1) The class row — derived from /preferred (#93) — is advertised alongside
 // the anthropic rows, and exactly once: the class entry still in classModelsJSON
 // is grace-ignored, never a second claude-frontier. Its provider members add no
@@ -251,8 +195,8 @@ func TestE2EClassSessionStickyAndCached(t *testing.T) {
 }
 
 // (5) A brain-side re-point becomes visible at the next refresh: the session
-// actuates the NEW member and exactly one class alert fires.
-func TestE2EClassRePointFiresOneAlert(t *testing.T) {
+// actuates the NEW member and exactly one class switchover is announced.
+func TestE2EClassRePointAnnouncesOneSwitch(t *testing.T) {
 	h, restore := newE2EClass(t)
 	defer restore()
 	oldFresh := bindFresh
@@ -273,19 +217,14 @@ func TestE2EClassRePointFiresOneAlert(t *testing.T) {
 		t.Fatalf("re-pointed request must actuate kimi, got %+v", hit)
 	}
 
-	alerts := classAlerts(t, h.e2eEnv)
-	if len(alerts) != 1 {
-		t.Fatalf("want exactly 1 alert, got %d", len(alerts))
+	moves := h.moves.take(t, 1)
+	if len(moves) != 1 {
+		t.Fatalf("want exactly 1 switchover, got %+v", moves)
 	}
-	a := alerts[0]
-	if a.Labels["alertname"] != "ClaudeClassSwitchover" ||
-		a.Labels["lane"] != "class:frontier" ||
-		a.Labels["from_account"] != "lane:fable" ||
-		a.Labels["to_account"] != "kimi/kimi-k3" ||
-		a.Labels["delivery"] != "telegram" {
-		t.Fatalf("alert labels wrong: %v", a.Labels)
+	if m := moves[0]; !m.class || m.scope != "frontier" || m.from != "lane:fable" || m.to != "kimi/kimi-k3" {
+		t.Fatalf("switchover wrong: %+v", m)
 	}
-	noMoreAlerts(t, h.e2eEnv) // a third request would re-observe the same member: no storm
+	h.moves.none(t) // a third request would re-observe the same member: no storm
 }
 
 // (6) A provider-member 429 crosses mid-request to the next candidate (the
@@ -319,10 +258,9 @@ func TestE2EClass429CrossesMemberMidRequest(t *testing.T) {
 		t.Fatalf("provider-member 429 recorded on Anthropic accounts: %v %v", a, b)
 	}
 
-	alerts := classAlerts(t, h.e2eEnv)
-	if len(alerts) != 1 || alerts[0].Labels["alertname"] != "ClaudeClassSwitchover" ||
-		alerts[0].Labels["to_account"] != "lane:fable" {
-		t.Fatalf("want one class cross alert to lane:fable, got %v", alerts)
+	moves := h.moves.take(t, 1)
+	if len(moves) != 1 || !moves[0].class || moves[0].to != "lane:fable" {
+		t.Fatalf("want one class cross to lane:fable, got %+v", moves)
 	}
 
 	// next request: bind cache still says kimi (fresh), but the cooldown detours
@@ -392,20 +330,18 @@ func TestE2EClassBothAccounts429CrossToProvider(t *testing.T) {
 	default:
 	}
 
-	// two switch events: the account swap (lane alert) + the member cross (class
-	// alert) — usually coalesced into one flush, but never assert the timer race
-	alerts := classAlertsN(t, h.e2eEnv, 2)
+	// two switchovers: the account swap (lane) + the member cross (class)
+	moves := h.moves.take(t, 2)
 	var sawLane, sawClass bool
-	for _, a := range alerts {
-		switch a.Labels["alertname"] {
-		case "ClaudeClassSwitchover":
-			sawClass = a.Labels["to_account"] == "kimi/kimi-k3"
-		default:
-			sawLane = sawLane || a.Labels["lane"] == "fable"
+	for _, m := range moves {
+		if m.class {
+			sawClass = m.to == "kimi/kimi-k3"
+		} else {
+			sawLane = sawLane || m.scope == "fable"
 		}
 	}
 	if !sawLane || !sawClass {
-		t.Fatalf("want a fable account-swap alert AND a class cross alert, got %v", alerts)
+		t.Fatalf("want a fable account swap AND a class cross, got %+v", moves)
 	}
 }
 
@@ -747,7 +683,7 @@ func TestE2EClassInterleavedContractsIntact(t *testing.T) {
 // ---- (15)-(18) the bind reason on the transcript (#86) ----
 //
 // The brain already says WHY a session sits where it does — the sentence
-// fireClassAlert logs into an alert nobody reads next to the transcript.
+// announceClassSwitch logs, carried next to the transcript.
 // These four pin the one property that makes it safe to render as an explanation:
 // bind_reason is present exactly when it describes the member that served, and is
 // absent — not stale, not empty-string — every other time.
@@ -959,10 +895,9 @@ func TestE2EClass429CrossSkipsBrainExhaustedMember(t *testing.T) {
 	if got := recordsOn("gpt"); len(got) != 0 {
 		t.Fatalf("gpt was never tried and must carry no record, got %v", got)
 	}
-	alerts := classAlerts(t, h.e2eEnv)
-	if len(alerts) != 1 || alerts[0].Labels["alertname"] != "ClaudeClassSwitchover" ||
-		alerts[0].Labels["to_account"] != "lane:fable" {
-		t.Fatalf("want one class cross alert kimi -> lane:fable, got %v", alerts)
+	moves := h.moves.take(t, 1)
+	if len(moves) != 1 || !moves[0].class || moves[0].to != "lane:fable" {
+		t.Fatalf("want one class cross kimi -> lane:fable, got %+v", moves)
 	}
 }
 
@@ -1019,7 +954,7 @@ func TestE2EClass429CrossHardLineComesFromBrain(t *testing.T) {
 
 // (B) The cross is a WALK, not a single shot: bound kimi 429s, gpt (20%, first
 // candidate) 429s too, the anthropic member serves. Both 429'd members cool;
-// the client sees the 200; one class alert per hop.
+// the client sees the 200; one class switchover per hop.
 func TestE2EClass429CrossWalksPastASecond429(t *testing.T) {
 	h, restore := newE2EClass(t)
 	defer restore()
@@ -1049,13 +984,13 @@ func TestE2EClass429CrossWalksPastASecond429(t *testing.T) {
 	if a, b := recordsOn(native), recordsOn(other); len(a)+len(b) != 0 {
 		t.Fatalf("the member that served must carry no record: %v %v", a, b)
 	}
-	alerts := classAlertsN(t, h.e2eEnv, 2)
+	moves := h.moves.take(t, 2)
 	var sawKimiToGpt, sawGptToFable bool
-	for _, a := range alerts {
-		if a.Labels["alertname"] != "ClaudeClassSwitchover" {
+	for _, m := range moves {
+		if !m.class {
 			continue
 		}
-		switch a.Labels["from_account"] + ">" + a.Labels["to_account"] {
+		switch m.from + ">" + m.to {
 		case "kimi/kimi-k3>gpt/gpt-5.6":
 			sawKimiToGpt = true
 		case "gpt/gpt-5.6>lane:fable":
@@ -1063,7 +998,7 @@ func TestE2EClass429CrossWalksPastASecond429(t *testing.T) {
 		}
 	}
 	if !sawKimiToGpt || !sawGptToFable {
-		t.Fatalf("want one class alert per hop (kimi>gpt, gpt>fable), got %v", alerts)
+		t.Fatalf("want one class switchover per hop (kimi>gpt, gpt>fable), got %+v", moves)
 	}
 
 	// The next request detours BOTH cooling members without contacting the brain.
@@ -1148,16 +1083,15 @@ func TestE2EClassKimiQuota403WalksLikeA429(t *testing.T) {
 	if why := classMemberDialable(t, "frontier", "kimi/kimi-k3"); why == "" {
 		t.Fatal("the 403-quota'd member's check must be no")
 	}
-	alerts := classAlertsN(t, h.e2eEnv, 1)
+	moves := h.moves.take(t, 1)
 	var saw bool
-	for _, a := range alerts {
-		if a.Labels["alertname"] == "ClaudeClassSwitchover" && a.Labels["to_account"] == "gpt/gpt-5.6" &&
-			strings.Contains(a.Annotations["summary"]+a.Annotations["description"]+a.Labels["reason"], "403") {
+	for _, m := range moves {
+		if m.class && m.to == "gpt/gpt-5.6" && strings.Contains(m.reason, "403") {
 			saw = true
 		}
 	}
 	if !saw {
-		t.Fatalf("want a class cross alert naming the 403 quota reason, got %v", alerts)
+		t.Fatalf("want a class cross naming the 403 quota reason, got %+v", moves)
 	}
 
 	// The next request detours kimi without touching it.
@@ -1228,7 +1162,7 @@ func TestE2EClassProviderAuth403IsNotExhaustion(t *testing.T) {
 }
 
 // (#90) Anthropic's client-shape refusal on the bound anthropic member: NOT
-// capacity. No record, no sibling-account swap, no lane switchover alert; the
+// capacity. No record, no sibling-account swap, no lane switchover; the
 // ladder walks to a rung whose credential the client can use (§2.6
 // wrong_member).
 func TestE2EClassShapeRejected429DoesNotTouchTheAccount(t *testing.T) {
@@ -1266,17 +1200,16 @@ func TestE2EClassShapeRejected429DoesNotTouchTheAccount(t *testing.T) {
 	if why := classMemberDialable(t, "frontier", "lane:fable"); why != "" {
 		t.Fatalf("lane:fable = %q, want dialable", why)
 	}
-	alerts := classAlertsN(t, h.e2eEnv, 1)
-	for _, a := range alerts {
-		if a.Labels["alertname"] != "ClaudeClassSwitchover" {
-			t.Fatalf("a shape rejection must not fire a lane switchover alert, got %v", alerts)
+	moves := h.moves.take(t, 1)
+	for _, m := range moves {
+		if !m.class {
+			t.Fatalf("a shape rejection must not switch the lane's account, got %+v", moves)
 		}
-		if a.Labels["to_account"] != "kimi/kimi-k3" ||
-			!strings.Contains(a.Annotations["summary"]+a.Annotations["description"]+a.Labels["reason"], "shape") {
-			t.Fatalf("class cross alert must name the shape rejection, got %v", alerts)
+		if m.to != "kimi/kimi-k3" || !strings.Contains(m.reason, "shape") {
+			t.Fatalf("class cross must name the shape rejection, got %+v", moves)
 		}
 	}
-	noMoreAlerts(t, h.e2eEnv)
+	h.moves.none(t)
 }
 
 // A capacity 429 that carries the unified ratelimit headers is capacity even if

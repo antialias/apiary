@@ -91,5 +91,5 @@ func TestE2EObserveQuotaWalkWritesOnlyTheServingSample(t *testing.T) {
 		t.Fatalf("kimi sample = %+v, want ok/frontier", s)
 	}
 
-	classAlertsN(t, h.e2eEnv, 2)
+	h.moves.take(t, 2)
 }

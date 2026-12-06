@@ -10,18 +10,13 @@ compute_preferred (core._notices_views) and calls Notices.tick() with it;
 this module keeps what it has seen and sent, decides what is due, and
 delivers it.
 
-  ran dry   one message when the account goes dry. It names the account,
-            what stops working, whether another member of each of its
-            classes still covers it, and where to pay.
-  reminder  while it stays dry, one more every 24 h after the ran-dry
-            message, on that message's schedule.
-  low       for an account whose balance is read: one warning when the
-            balance would run out within about a day at the last 7 days'
-            pace, unless the pot's own reset comes first. One per cycle: a
-            recharge (a purchase, a plan's cycle reset) ends the cycle,
-            clears the warning and anything due, so a purchase after a
-            warning is followed by no ran-dry message. None within 24 h of a
-            ran-dry or reminder message.
+One message, when the account goes dry ("ran dry: needs payment"): it names
+the account, what stops working and where to pay. One per depletion: no
+warning before it, no reminder while it lasts, no "it's back" after it.
+
+The account's state is ok, low or dry, and Scry shows it. Low is a state
+only, never a message: a read balance that would run out within about a day
+at the last 7 days' pace, unless the pot's own reset comes first.
 
 A recharge is a rise in the polled balance that leaves more than a day's
 burn, or any rise while the pace is unknown. A smaller rise (a refund near
@@ -31,31 +26,34 @@ One rule of dry for every prepaid pot. It starts when the pot's own check
 reads `no (balance, until_paid)` on a reading newer than the last dry's end,
 or when the proxy reports the pot shut (a view's shut_at) after that end; a
 shut counts on a pot the poll reads too (a "not enough credits for this
-job" refusal with credits left). It ends only when money shows: a recharge,
-a counted ledger entry on the pot newer than the dry's start (it served a
-paid request), or the owner's re-check after the start. A poll that reads a
-balance with no recharge does not end it. A dry that starts within
-24 h of the account's last ran-dry or reminder message sends no ran-dry: it
-keeps that message's reminder schedule, so an account that flaps is told at
-most once a day.
+job" refusal with credits left). It ends only when money shows, after the
+dry's start: a recharge, the owner's re-check, or, on a pot no poll reads
+(no balance in the view and none sampled), a counted ledger entry on the
+pot (it served a paid request). On a polled pot a charge ends nothing: a job admitted
+before the refusal lands its charge after it, and the poll is what says
+whether money came. A poll that reads a balance with no recharge does not
+end it either. Each new dry is a new depletion and sends its own message.
 
-There is no "it's back" message and no quiet hours: a message goes when its
-event happens, and its times are in UTC.
+There are no quiet hours: a message goes when its event happens, and its
+times are in UTC.
 
 The queue. Beside the prepaid rules, an edition's own code may hand this
 sender one message to deliver (queue(id, kind, account, title, summary, desc,
-labels)): its words and its labels are the caller's, and it goes through the
-same bridge, worker, retry rule and file as the prepaid notices. The id is the
+labels)): its words and its labels (all but delivery) are the caller's, and
+it goes through the same bridge, worker, retry rule and file as the prepaid
+notices. The id is the
 caller's and names one message: queueing an id already queued or sent does
 nothing, so a caller that queues again after a restart sends nothing twice. A
 queued message on a tenant whose notices are off (no bridge, or not bridged)
 is recorded as not sent, with the reason, and never posted. tick() never
 touches the queue, and the queue never touches the prepaid records.
 
-Delivery is the proxy's: Alertmanager-webhook JSON posted to the alert bridge
-(SWITCH_BRIDGE_URL), labels {alertname, alertroute: prepaid, delivery:
-critical, account} (a queued message's labels are its caller's), so each goes
-to chat and a phone push. The tick only
+Delivery: Alertmanager-webhook JSON posted to the alert bridge
+(SWITCH_BRIDGE_URL), labels {alertname, alertroute: prepaid, delivery,
+account} (a queued message's alertname, alertroute and account are its
+caller's). `delivery` is DELIVERY, "telegram", on every message, prepaid and
+queued: a chat message, never a push that breaks through Do Not Disturb, and
+no caller can raise it (queue() refuses a caller's delivery). The tick only
 decides; one worker thread posts (start(), kick()), so a slow bridge never
 holds compute_preferred or /reports. A message counts as delivered on a 2xx
 whose body says any channel delivered (telegram or ha true), each channel's
@@ -68,10 +66,9 @@ The state is a JSON file (SWITCH_NOTICES_FILE), written atomically on each
 change and read at start, so a restart neither forgets nor resends:
 
   {"version": 1, "seq": n, "accounts": {account: {state: ok|low|dry, since,
-   warned_at, dry_sent_at, last_reminder_at, dry_at (the last dry's start),
-   end_at (what ended it, at), samples: [[at, balance]...],
-   sent: [<= SENT_MAX notices, oldest first], pending: {id, kind, slot, words,
-   tries, next_at} | null}},
+   dry_sent_at, dry_at (the last dry's start), end_at (what ended it, at),
+   samples: [[at, balance]...], sent: [<= SENT_MAX notices, oldest first],
+   pending: {id, kind, words, tries, next_at} | null}},
    "queued": {"pending": [{id, kind, account, words, labels, queued_at, tries,
    next_at}...], "sent": [<= SENT_MAX, oldest first]}}
 
@@ -79,12 +76,13 @@ It is not fsynced, as the brain's own state file (_save_state) is not: a
 power cut can lose the last change, and with it at most one resend.
 
 /preferred `notices` (payload()) is the contract Scry reads: per prepaid
-account its state, since, name, serves, billing_url, pace, classes and sent;
-and `queued`, the queue's sent ring (each message's id, kind, account, at,
-ok, channels, tries, detail), so a page can say whether one was delivered.
+account its state, since, name, serves, billing_url, pace, classes and sent
+(a ring written by an earlier version may still list the retired kinds low
+and reminder); and `queued`, the queue's sent ring (each message's id, kind,
+account, at, ok, channels, tries, detail), so a page can say whether one was
+delivered.
 """
 import json
-import math
 import os
 import threading
 import time
@@ -99,9 +97,9 @@ RETRY_FIRST_S = 60.0    # a failed delivery is tried again after this,
 RETRY_MAX_S = 1800.0    # doubling, at most this
 WORKER_PERIOD_S = 30.0  # the worker's pass when nothing kicks it
 POST_TIMEOUT_S = 5.0    # the bridge's answer
-KINDS = ("low", "dry", "reminder")
-ALERTNAMES = {"low": "PrepaidAccountLow", "dry": "PrepaidAccountDry",
-              "reminder": "PrepaidAccountDryReminder"}
+KINDS = ("dry",)
+ALERTNAMES = {"dry": "PrepaidAccountDry"}
+DELIVERY = "telegram"   # every message's delivery label: a chat message, never a critical push
 NO_BRIDGE = "no bridge address"
 NOT_LAN = "not a LAN tenant: the bridge is the household's"
 
@@ -138,9 +136,17 @@ def _http_post(url, body):
 
 
 def _new_record():
-    return {"state": "ok", "since": None, "warned_at": None, "dry_sent_at": None,
-            "last_reminder_at": None, "dry_at": None, "end_at": None, "samples": [], "sent": [],
-            "pending": None}
+    return {"state": "ok", "since": None, "dry_sent_at": None, "dry_at": None, "end_at": None,
+            "samples": [], "sent": [], "pending": None}
+
+
+def _read_record(rec):
+    """A record as the file holds it, on _new_record's keys: a key an earlier
+    version kept goes, and so does a pending notice of a kind no longer sent."""
+    out = {k: rec.get(k, v) for k, v in _new_record().items()}
+    if not (isinstance(out["pending"], dict) and out["pending"].get("kind") in KINDS):
+        out["pending"] = None
+    return out
 
 
 # ---- the pace ------------------------------------------------------------------
@@ -183,21 +189,9 @@ def _sample(rec, balance, at):
 
 # ---- the words -----------------------------------------------------------------
 
-def _num(v):
-    return f"{v:,.0f}" if abs(v) >= 10 else f"{v:,.1f}".rstrip("0").rstrip(".")
-
-
-def _unit_words(unit):
-    """acme_credit -> credits, acme_input_token -> tokens."""
-    if not unit:
-        return "units"
-    return unit.rsplit("_", 1)[-1] + "s"
-
-
-def _utc(t, with_time=True):
+def _utc_day(t):
     d = datetime.fromtimestamp(t, timezone.utc)
-    s = f"{d:%b} {d.day}"
-    return f"{s} {d:%H:%M} UTC" if with_time else s
+    return f"{d:%b} {d.day}"
 
 
 def _serves(v):
@@ -205,58 +199,32 @@ def _serves(v):
     return s[:1].upper() + s[1:]
 
 
-def _coverage(classes):
-    """'Class images still has other/model-x; images-acme has nothing
-    else', or 'nothing else covers it' with no class."""
-    if not classes:
-        return "Nothing else covers it"
-    parts = []
-    for i, c in enumerate(classes):
-        name = ("Class " if i == 0 else "") + c["class"]
-        parts.append(f"{name} still has {c['covered_by']}" if c.get("covered_by")
-                     else f"{name} has nothing else")
-    return "; ".join(parts)
-
-
-def message(kind, account, v, since=None, test=False):
-    """(title, summary, description) of one notice on view v."""
+def message(account, v, test=False):
+    """(title, summary, description) of the ran-dry message on view v: what
+    stopped, the pot's own reset when it has one, and where to pay. It says
+    nothing of what else covers the account's classes: Scry's classes page
+    shows the members."""
     name = v.get("name") or account
-    serves = _serves(v)
-    pay = f" Top up: {v['billing_url']}" if v.get("billing_url") else ""
-    if kind == "low":
-        p = v.get("pace") or {}
-        unit = _unit_words(v.get("unit"))
-        days = p.get("span_days") or 7
-        title = f"{name}: about a day of credit left"
-        summary = f"{serves} stops within about a day."
-        desc = (f"{_num(v['balance'])} {unit} left; the last {days} day{'s' if days != 1 else ''} "
-                f"spent about {_num(p.get('per_day') or 0)} a day. {serves} stops when it runs "
-                f"out; {_coverage(v.get('classes'))[:1].lower()}{_coverage(v.get('classes'))[1:]}."
-                + pay)
-    elif kind == "dry":
-        title = f"{name} ran dry: needs payment"
-        summary = f"{serves} stopped."
-        desc = f"{serves} stopped. {_coverage(v.get('classes'))}."
-        if v.get("resets_at"):
-            desc += f" Credits reset {_utc(v['resets_at'], with_time=False)}."
-        desc += pay
-    else:
-        title = f"{name} still needs payment"
-        summary = f"{serves} is still stopped."
-        desc = f"{serves} stopped" + (f" since {_utc(since)}" if since else "") + "." + pay
+    title = f"{name} ran dry: needs payment"
+    summary = f"{_serves(v)} stopped."
+    desc = []
+    if v.get("resets_at"):
+        desc.append(f"Credits reset {_utc_day(v['resets_at'])}.")
+    if v.get("billing_url"):
+        desc.append(f"Top up: {v['billing_url']}")
     if test:
         title, summary = "[test] " + title, "[test] " + summary
-    return title, summary, desc
+    return title, summary, " ".join(desc)
 
 
 def alert_body(kind, account, title, summary, desc, labels=None):
-    """The bridge's Alertmanager-webhook JSON, as the proxy posts it. labels:
-    a queued message's own (its caller's); else the prepaid kind's."""
+    """The bridge's Alertmanager-webhook JSON. labels: a queued message's own
+    (its caller's); else the prepaid kind's. Either way its delivery is
+    DELIVERY."""
     if labels is None:
-        labels = {"alertname": ALERTNAMES[kind], "alertroute": "prepaid",
-                  "delivery": "critical", "account": account}
+        labels = {"alertname": ALERTNAMES[kind], "alertroute": "prepaid", "account": account}
     return {"status": "firing", "alerts": [{
-        "status": "firing", "labels": dict(labels),
+        "status": "firing", "labels": dict(labels, delivery=DELIVERY),
         "annotations": {"title": title, "summary": summary, "description": desc}}]}
 
 
@@ -283,7 +251,7 @@ def _new_queue():
     return {"pending": [], "sent": []}
 
 
-QUEUE_LABELS = ("alertname", "alertroute", "delivery", "account")
+QUEUE_LABELS = ("alertname", "alertroute", "account")
 
 
 def _retry_after(tries):
@@ -340,7 +308,7 @@ class Notices:
         self._seq = int(doc.get("seq") or 0)
         for acct, rec in doc["accounts"].items():
             if isinstance(rec, dict):
-                self._accounts[acct] = dict(_new_record(), **rec)
+                self._accounts[acct] = _read_record(rec)
         q = doc.get("queued")
         if isinstance(q, dict):
             self._queued = {k: [e for e in (q.get(k) or []) if isinstance(e, dict) and e.get("id")]
@@ -402,10 +370,6 @@ class Notices:
         # A recharge is a rise that leaves more than a day's burn, or any rise
         # while the pace is unknown; a smaller one (a refund) ends nothing.
         recharge = rose and (p is None or v["balance"] > p["per_day"])
-        if recharge and (rec["warned_at"] is not None or rec["pending"] is not None):
-            # A recharge ends the cycle: the warning and anything due.
-            rec.update(warned_at=None, pending=None)
-            changed = True
         dry = rec["state"] == "dry"
         if dry:
             end = self._dry_end(rec, v, recharge, now)
@@ -415,11 +379,9 @@ class Notices:
         else:
             start = self._dry_start(rec, v, now)
             if start is not None:
-                rec["dry_at"], dry = start, True
-                if not self._told_within_a_day(rec, now):
-                    # A new episode: its own ran-dry. Within 24 h of the last
-                    # message it keeps that message's reminder schedule.
-                    rec.update(dry_sent_at=None, last_reminder_at=None)
+                # A new depletion: its own ran-dry message.
+                rec.update(dry_at=start, dry_sent_at=None)
+                dry = True
                 changed = True
         if dry:
             state = "dry"
@@ -434,12 +396,6 @@ class Notices:
             rec["state"], rec["since"] = state, now
             changed = True
         return changed
-
-    @staticmethod
-    def _told_within_a_day(rec, now):
-        """Was a ran-dry or reminder message sent in the last 24 h?"""
-        last = max(rec["dry_sent_at"] or 0, rec["last_reminder_at"] or 0)
-        return bool(last) and now - last < DAY
 
     @staticmethod
     def _dry_start(rec, v, now):
@@ -460,35 +416,27 @@ class Notices:
     @staticmethod
     def _dry_end(rec, v, recharge, now):
         """What ends the dry, at, or None: money shows. A recharge of the
-        polled balance, a counted ledger entry on the pot after the dry's
-        start, or the owner's re-check after it."""
+        polled balance, or the owner's re-check after the dry's start; on a
+        pot no poll reads (no balance in the view, none sampled), a counted
+        ledger entry on the pot after the start too. On a polled pot a
+        charge is a job admitted before the refusal, not money."""
         if recharge:
             return v.get("read_at") or now
         start = rec.get("dry_at")
         if start is None:  # a dry from before the rule: its start is unknown
             start = rec.get("since") or 0
-        for k in ("charged_at", "recheck_at"):
+        polled = v.get("balance") is not None or bool(rec["samples"])
+        for k in ("recheck_at",) if polled else ("charged_at", "recheck_at"):
             t = v.get(k)
             if t is not None and t > start:
                 return t
         return None
 
-    def _due(self, rec, now):
-        """(kind, slot) of what is due on the record, or None. A reminder's
-        slot is the 24 h mark of the ran-dry message it is sent for: the
-        latest one passed, so a brain that was down sends one, not each. No
-        low warning within 24 h of a ran-dry or reminder message."""
-        if rec["state"] == "dry":
-            if rec["dry_sent_at"] is None:
-                return "dry", None
-            base = rec["last_reminder_at"] or rec["dry_sent_at"]
-            if now >= base + DAY:
-                k = math.floor((now - rec["dry_sent_at"]) / DAY)
-                return "reminder", rec["dry_sent_at"] + k * DAY
-            return None
-        if rec["state"] == "low" and rec["warned_at"] is None and not self._told_within_a_day(rec, now):
-            return "low", None
-        return None
+    @staticmethod
+    def _due(rec):
+        """The kind of what is due on the record, or None: a ran-dry message,
+        once per dry."""
+        return "dry" if rec["state"] == "dry" and rec["dry_sent_at"] is None else None
 
     def tick(self, views, now):
         """One pass in the caller's path: fold each view in and note what is
@@ -503,23 +451,19 @@ class Notices:
                 v = views[acct]
                 rec = self._accounts.setdefault(acct, _new_record())
                 changed |= self._observe(acct, rec, v, now)
-                due = self._due(rec, now)
+                due = self._due(rec)
                 p = rec["pending"]
                 if due is None or not url:
                     if p is not None:
                         rec["pending"] = None
                         changed = True
                     continue
-                if p is None or p["kind"] != due[0] or p.get("slot") != due[1]:
+                if p is None or p["kind"] != due:
                     self._seq += 1
-                    p = rec["pending"] = {"id": f"n-{int(now)}-{self._seq}", "kind": due[0],
-                                          "slot": due[1], "tries": 0, "next_at": None}
+                    p = rec["pending"] = {"id": f"n-{int(now)}-{self._seq}", "kind": due,
+                                          "tries": 0, "next_at": None}
                     changed = True
-                pv = dict(v, pace=pace(rec["samples"], v.get("balance"), v.get("unit")))
-                if pv["pace"] is not None:
-                    pv["pace"]["span_days"] = max(1, round(min(
-                        rec["samples"][-1][0] - rec["samples"][0][0], WINDOW_S) / DAY))
-                words = list(message(due[0], acct, pv, since=rec["since"]))
+                words = list(message(acct, v))
                 if p.get("words") != words:
                     p["words"] = words
                     changed = True
@@ -571,14 +515,7 @@ class Notices:
         still = (rec["pending"] or {}).get("id") == p["id"]
         if ok:
             if still:
-                rec["pending"] = None
-            # A message sent counts for the 24 h rule even when its episode ended in flight.
-            if p["kind"] == "dry":
-                rec["dry_sent_at"] = now
-            elif p["kind"] == "reminder":
-                rec["last_reminder_at"] = p["slot"]
-            elif still:
-                rec["warned_at"] = now
+                rec.update(pending=None, dry_sent_at=now)
             self.log(f"notices: {acct} {p['kind']} sent ({p['id']}" + (f"; {detail}" if detail else "") + ")")
         elif still:
             rec["pending"].update(tries=tries, next_at=now + _retry_after(tries))
@@ -610,13 +547,16 @@ class Notices:
     def queue(self, id, kind, account, title, summary, desc, labels, now=None):
         """Queue one message of the caller's: delivered by the worker's next
         pass (kick() it), with the prepaid notices' retry rule under this id.
-        labels are the message's whole label set (alertname, alertroute,
-        delivery, account). An id already queued or sent is not queued again.
+        labels are the message's labels (alertname, alertroute, account);
+        its delivery is DELIVERY, and a caller's own delivery label is
+        refused. An id already queued or sent is not queued again.
         With the notices off it is recorded as not sent and never posted.
         Written to the file before it returns. -> True when it was queued."""
         if not (isinstance(id, str) and id) or not all(isinstance(labels.get(k), str) and labels[k]
                                                        for k in QUEUE_LABELS):
             raise ValueError("a queued message needs an id and its labels: " + ", ".join(QUEUE_LABELS))
+        if "delivery" in labels:
+            raise ValueError(f"a queued message's delivery is {DELIVERY!r}, not the caller's")
         now = time.time() if now is None else now
         url = self.url()
         with self._lock:
@@ -740,7 +680,7 @@ def send_test(account, preferred_url=None, post=None, tenant=None):
         raise ValueError(f"{account!r} is not a prepaid account in {src}")
     v = {"name": n.get("name"), "serves": n.get("serves"),
          "billing_url": n.get("billing_url"), "classes": n.get("classes")}
-    title, summary, desc = message("dry", account, v, test=True)
+    title, summary, desc = message(account, v, test=True)
     try:
         status, reply = (post or _http_post)(url, alert_body("dry", account, title, summary, desc))
     except Exception as e:  # noqa: BLE001
