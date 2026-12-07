@@ -111,8 +111,8 @@ from urllib.parse import parse_qs, urlparse
 #                      its pot is refused (_money_problems) and reads no
 #                      (unknown) (_budget_gate)
 #   _LEDGER_RATE_TABLES the tables each unit's charges need (ledger.rate_tables),
-#                      published so the brain's gate, the proxy's and the
-#                      proxy's deploy preflight check exactly these. A unit not
+#                      published so the brain's gate and the proxy's check
+#                      exactly these. A unit not
 #                      listed has no rule, and none of its charges are counted
 #   _MODEL_MODALITY    (provider, model) -> what the model makes, when not chat
 #   ROUTES             (method, path) -> a driver's HTTP handler
@@ -589,10 +589,9 @@ _CLASS_ORDERS = ("funding", "priority")
 # The LAN tenant's mark on a class it offers to new members (_starter); a
 # member's document cannot offer anything, so it may not carry the key.
 # The previous brain's visibility mark (one classes document for every
-# tenant), retired by migrate_classes.py; a revision from before it carries it.
+# tenant), retired; a revision from before it carries it.
 _LAN_ONLY_REASON = ("lan_only is retired: each tenant has its own classes, and `onboarding` "
-                    "marks the classes offered to new members (lan_only: true is onboarding: false; "
-                    "migrate_classes.py rewrote the document)")
+                    "marks the classes offered to new members (lan_only: true is onboarding: false)")
 _ONBOARDING_MEMBER_REASON = ("onboarding marks a class the operator offers to new members; "
                              "only the LAN tenant's document carries it")
 
@@ -621,7 +620,7 @@ _MEMBER_KEYS = frozenset((
     "anthropic_token_ratio", "reserve_ceiling", "calibrated_at", "calibration_ref",
     "pay", "stop_at"))
 _SPEND_CREDITS_REASON = ("spend_credits is retired: `pay` lists the money pots a route may "
-                         "draw (run migrate_pay.py to translate it)")
+                         "draw (name the member's pots there instead)")
 
 
 # A route's pay may name every account of a provider at once (C13):
@@ -1065,20 +1064,6 @@ def _drop_non_finite(v, warnings, where="$"):
     return v
 
 
-def _leftover_root_classes():
-    """The warning for a classes.json left at the creds root, or None. A brain
-    before per-tenant classes read it there; this one never does, so it is a
-    document not moved (an upgrade that skipped the migration) and routing
-    runs on the LAN tenant's own."""
-    path = os.path.join(CREDS_DIR, "classes.json")
-    if not os.path.exists(path):
-        return None
-    return (f"{path} is the previous brain's one classes document, and this brain does not read it: "
-            "stop the brain and run `python3 migrate_classes.py migrate --creds-dir <the creds dir>` "
-            "to move it into the LAN tenant's dir (it refuses while that dir holds a classes.json too: "
-            "keep the one that is live, remove the other)")
-
-
 def _load_classes(t):
     """Load tenant t's classes document from its dir (its creation, at boot or
     on PUT /tenants). A missing file means no classes; an unreadable one logs
@@ -1105,11 +1090,6 @@ def _load_classes(t):
         log(f"WARN {t.id}: classes file {path}: {msg}")
         warnings.append(msg)
         raw = None
-    if t.lan:
-        leftover = _leftover_root_classes()
-        if leftover:
-            log(f"WARN {t.id}: {leftover}")
-            warnings.append(leftover)
     if raw is None:
         t.classes, t.classes_doc, t.classes_warnings, t.lane_settings = [], [], warnings, {}
         return
@@ -1213,8 +1193,8 @@ def _starter(lan_doc, live):
     not copied. The `lanes` map is copied with the same pay translation.
     `dropped` names each loss, [{class, member?, pay?, why}], why one of
     exact_pay, not_connectable, empty; a bare lane's pay names class null and
-    member lane:<lane>. The join, GET /classes/starter and migrate_classes.py
-    all derive it here."""
+    member lane:<lane>. The join and GET /classes/starter both derive it
+    here."""
     arr, lanes = _split_classes_doc(lan_doc) or ([], {})
     out, dropped = [], []
     for c in arr:

@@ -192,8 +192,8 @@ type checkLedger struct {
 	Pots  map[string]ledgerPot   `json:"pots"`
 	Rates map[string]ledgerRates `json:"rates"` // per unit: what ledger.go charges by
 	// RateTables is, per unit, the tables its charges need (the brain's
-	// _LEDGER_RATE_TABLES): the one rule the brain's gate, this one and the
-	// deploy preflight check. A unit it does not list has no rule, and no
+	// _LEDGER_RATE_TABLES): the one rule the brain's gate and this one check.
+	// A unit it does not list has no rule, and no
 	// budget on its pot can say it has room.
 	RateTables map[string][]string `json:"rate_tables"`
 	// UnreadableLines counts the brain's ledger lines it could not read: any

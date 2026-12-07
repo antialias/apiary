@@ -1185,7 +1185,7 @@ class TestTargetContract(unittest.TestCase):
         self.assertEqual(w["scoped:Fable"]["used_pct"], 85.0)
         for name, entry in w.items():
             # Every window carries aliases (null on 5h/7d: the proxy names
-            # those itself); the proxy's preflight requires the key.
+            # those itself).
             self.assertIn("aliases", entry, f"window {name}")
             self.assertIsInstance(entry["resets_at"], int,
                                   f"window {name}: ISO resets_at must land as epoch")
@@ -2158,8 +2158,8 @@ class TestStopAt(PayBase):
 
 class TestTolerantLoadOfRetiredKeys(PayBase):
     def test_spend_credits_is_ignored_with_a_warning_and_the_class_kept(self):
-        """A document written for the previous brain still loads every class
-        (the deploy gap before migrate_pay.py runs); the member pays nothing."""
+        """A document written for an older brain still loads every class;
+        the member pays nothing."""
         cfg = pay_cfg()
         cfg[0]["members"][2]["spend_credits"] = True  # gpt, file order
         out = load_classes(cfg)
@@ -7575,20 +7575,6 @@ class TestClassesPerTenant(DocAPIBase):
         code, body, _ = self.raw("GET", f"{self.BP}/class-bind?class=beta&session=s-b")
         self.assertEqual(code, 404, body)
 
-    def test_a_leftover_root_document_is_warned_of(self):
-        root = os.path.join(ex.CREDS_DIR, "classes.json")
-        with open(root, "w") as f:
-            f.write("[]")
-        self.addCleanup(os.remove, root)
-        load_classes(self.a_doc())
-        warned = [w for w in T.classes_warnings if root in w]
-        self.assertEqual(len(warned), 1, T.classes_warnings)
-        self.assertIn("migrate_classes.py migrate", warned[0])
-        load_classes(self.a_doc(), self.B)
-        self.assertFalse(any(root in w for w in self.B.classes_warnings), "the operator's to fix")
-        code, body, _ = self.raw("GET", f"{TP}/classes")
-        self.assertTrue(any(root in w for w in body["warnings"]), body)
-
     def test_a_members_hand_edited_onboarding_is_ignored_with_a_warning(self):
         offered = frontier_cfg()
         offered[0]["onboarding"] = True
@@ -9527,7 +9513,7 @@ class TestClassesSettingsValidation(PayBase):
         self.assert_refused({"classes": frontier_cfg(), "budget": 1}, "money document")
         m = pay_cfg()
         m[0]["members"][2]["spend_credits"] = True
-        self.assert_refused(m, "spend_credits is retired", "migrate_pay.py")
+        self.assert_refused(m, "spend_credits is retired", "name the member's pots there")
         m[0]["members"][2]["spend_credits"] = False
         self.assert_refused(m, "spend_credits is retired")
 
@@ -9734,7 +9720,7 @@ class TestClassesDocAPIWithSettings(DocAPIBase, PayBase):
         code, p, _ = self.req("PUT", "/classes", {"doc": doc, "reason": "x"},
                               headers={"If-Match": rev})
         self.assertEqual(code, 422)
-        self.assertTrue(any("migrate_pay.py" in e for e in p["errors"]))
+        self.assertTrue(any("name the member's pots there" in e for e in p["errors"]))
 
 
 class TestSettingsNumbersAreFinite(PayBase, HTTPBase):
@@ -11569,10 +11555,10 @@ class TestReportsEndpoint(_LogCapture, DocAPIBase, PayBase):
         with mock.patch.object(ex, "SWITCH_KEY", ""):
             self.assertEqual(self.post(body)[0], 503)
         self.assertEqual(T.reported, {})
-        preflight = {"reporter": "deploy-preflight", "events": []}
-        self.assertEqual(self.post(preflight, key=None)[0], 401, "the deploy preflight's probe")
+        empty = {"reporter": "probe", "events": []}
+        self.assertEqual(self.post(empty, key=None)[0], 401, "an empty unauthenticated post")
         with mock.patch.object(ex, "SWITCH_KEY", ""):
-            self.assertEqual(self.post(preflight, key=None)[0], 503)
+            self.assertEqual(self.post(empty, key=None)[0], 503)
 
     def test_ended_carries_the_refusals_fields(self):
         now = time.time()

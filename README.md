@@ -116,23 +116,6 @@ member declares its `context_window`. A member from another provider also declar
 `anthropic_token_ratio`: that provider's token count for a body divided by Anthropic's count
 for the same body.
 
-**Upgrading from one classes document.** A brain from before per-tenant classes kept one
-`classes.json` at the top of the volume; this one reads the tenant's own and ignores that file.
-Move it once, with the brain stopped (a class marked `lan_only` becomes one marked
-`onboarding: false`, every other class `onboarding: true`; the command prints what it did):
-
-    docker compose stop brain
-    docker compose run --rm --no-deps --entrypoint python3 brain migrate_classes.py migrate --creds-dir /creds
-    docker compose up -d
-
-The old files stay beside the moved ones, as `<file>.before-tenants`, until you are content
-with the brain on the moved document; then remove them:
-
-    docker compose run --rm --no-deps --entrypoint python3 brain migrate_classes.py finish --creds-dir /creds
-
-Before then, `migrate_classes.py revert --creds-dir /creds` (brain stopped) puts them back as
-they were. While a `classes.json` is still at the top of the volume, the brain warns of it in
-its log and on the classes page.
 ## The forecast's days
 
 The brain keeps four weeks of served dollars by the hour and forecasts the coming week from
