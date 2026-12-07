@@ -304,3 +304,17 @@ func (tn *tenant) apiKeyStatus() []map[string]any {
 	}
 	return out
 }
+
+// apiKeyHeld is what this proxy already knows of an account's key, without
+// asking the brain: held (a key in hand, fresh or not), or known to be none
+// (the brain said it has none), or neither (never asked, or every ask
+// failed). For a reply's X-Switch-Why, which never waits on the brain.
+func (tn *tenant) apiKeyHeld(account string) (held, known bool) {
+	tn.apiKeyMu.Lock()
+	defer tn.apiKeyMu.Unlock()
+	e, has := tn.apiKeys[account]
+	if !has {
+		return false, false
+	}
+	return e.val != "", true
+}

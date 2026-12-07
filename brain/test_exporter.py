@@ -5273,12 +5273,21 @@ class TestClassEndpointsHTTP(HTTPBase):
         self.get("/class-bind?class=frontier&session=http-s1", key=self.KEY)
         code, p = self.get("/class-pin?class=frontier&member=kimi/kimi-k3", key=self.KEY)
         self.assertEqual(code, 200)
-        self.assertEqual(p["classes"]["frontier"]["pinned"], "kimi/kimi-k3")
+        self.assertEqual((p["class"], p["pinned"]), ("frontier", "kimi/kimi-k3"),
+                         "the answer is the class's pin state, not the lane dump")
+        self.assertNotIn("lanes", p)
+        self.assertEqual(p["sessions"]["http-s1"]["member"], "kimi/kimi-k3")
+        lm = p["sessions"]["http-s1"]["last_move"]
+        self.assertEqual(lm["kind"], "pin")
+        self.assertTrue(lm["reason"].startswith("pinned to kimi/kimi-k3"))
+        self.assertIsInstance(lm["at"], float)
+        self.assertNotIn("reason", p["sessions"]["http-s1"], "a reason is history, under last_move")
         self.assertEqual(bound_member("http-s1"), "kimi/kimi-k3", "pin applies immediately")
         _, b = self.get("/class-bind?class=frontier&session=http-s2", key=self.KEY)
         self.assertEqual(b["member"]["id"], "kimi/kimi-k3")
         code, p = self.get("/class-pin?class=frontier&member=clear", key=self.KEY)
-        self.assertIsNone(p["classes"]["frontier"]["pinned"])
+        self.assertIsNone(p["pinned"])
+        self.assertEqual(p["pointer"], "lane:opus", "what a new session binds to with no pin")
 
     def test_class_pin_unknown_member_404(self):
         code, p = self.get("/class-pin?class=frontier&member=nope", key=self.KEY)
@@ -8957,6 +8966,267 @@ class TestSessionMovesOnChecks(_LogCapture, PayBase):
         age_session("s1")
         ex.compute_preferred(T)
         self.assertEqual(bound_member("s1"), "gpt/gpt-5.6")
+
+
+def age_moves(sid, cname="frontier", seconds=ex.SW_DWELL + 100):
+    """Put a session's last move of every kind (since and last_switch) a
+    dwell and more in the past: the return's own gate (_return_at)."""
+    with T.plock:
+        s = T.preferred["classes"][cname]["sessions"][sid]
+        s["since"] = s["last_switch"] = time.time() - seconds
+
+
+def session_of(sid, cname="frontier"):
+    with T.plock:
+        return copy.deepcopy(T.preferred["classes"][cname]["sessions"][sid])
+
+
+class TestReturnAfterRefusal(_LogCapture, PayBase):
+    """§2.3's return: a session a refusal moved goes back to the class's first
+    choice once it admits again, after the dwell; for every request kind and
+    either funding. Heat is not a refusal: only drift-up brings a session back
+    to a member that was hot. The image door's case (Google refused, Runway
+    drew, Google back) is household/test_household.py's TestImageReturn."""
+
+    def paid_pair(self):
+        """frontier with opus and gpt both on money (both pots unranked, so
+        the pointer is opus by priority) and kimi spent: s1 binds to opus."""
+        cfg = pay_cfg(opus=[POT_A], gpt=["gpt/credits"])
+        classes_reset(opus_spent(), gpt_on_credits(), kimi_result(five_hour=100.0), cfg=cfg)
+        self.assertEqual(self.bind()[1]["member"]["id"], "lane:opus")
+        self.assertEqual(route_check("frontier/lane:opus", ACCT_A)["check"], "paid")
+
+    def refuse_opus(self):
+        with T.lock:
+            T.state[ACCT_A] = opus_spent(credits=False)  # its credits shut: no (spent)
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6", "rebound to the pointer at once")
+
+    def admit_opus(self):
+        with T.lock:
+            T.state[ACCT_A] = opus_spent()  # credits on again
+        self.assertEqual(class_pointer(), "lane:opus")
+
+    def test_paid_to_paid_returns_after_the_dwell(self):
+        self.paid_pair()
+        self.refuse_opus()
+        s = session_of("s1")
+        self.assertEqual(s["move"], {"kind": "rebind", "from": "lane:opus", "then": "no:spent"})
+        self.assertIn("lane:opus", s["refused"])
+        self.admit_opus()
+        age_session("s1")  # the switch stamp is old; the rebind is not
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6", "inside the dwell since the rebind")
+        self.capture_log()
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "lane:opus", "back to the first choice")
+        line = next(ln for ln in self.logged if "session s1 -> lane:opus" in ln)
+        self.assertIn("(return: lane:opus paid", line)
+        s = session_of("s1")
+        self.assertEqual(s["move"]["kind"], "return")
+        self.assertEqual(s["refused"], {}, "nothing above it refused now")
+
+    def test_chat_allowance_returns_mid_window(self):
+        """The same shape on allowance: opus's route reads no (pay) while its
+        reading is spent, so s1 rebinds to kimi; when opus reads open again
+        mid-window (no reset boundary crossed), s1 returns once the dwell has
+        passed, without waiting for drift-up."""
+        classes_reset(opus_acct(30, resets=True), kimi_result(), cfg=pay_cfg())
+        self.bind()
+        set_opus(cap=100)
+        self.assertEqual(bound_member("s1"), "kimi/kimi-k3")
+        self.assertEqual(session_of("s1")["move"]["then"], "no:pay")
+        set_opus(cap=20)  # the same window: its resets_at did not move
+        self.assertEqual(bound_member("s1"), "kimi/kimi-k3", "inside the dwell")
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "lane:opus")
+
+    def test_a_pin_holds_it_and_the_return_follows_the_unpin(self):
+        self.paid_pair()
+        self.refuse_opus()
+        with T.plock:
+            T.preferred["classes"]["frontier"]["pinned"] = "gpt/gpt-5.6"
+        self.admit_opus()
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6", "the pin holds it")
+        _, b = self.bind()
+        self.assertEqual(b["holds"], [{"member": "lane:opus", "ends": "pin", "at": None}])
+        with T.plock:
+            T.preferred["classes"]["frontier"]["pinned"] = None
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "lane:opus", "the return applies when the pin ends")
+
+    def test_the_dwell_holds_it(self):
+        self.paid_pair()
+        self.refuse_opus()
+        self.admit_opus()
+        for _ in range(3):
+            ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6")
+        _, b = self.bind()
+        s = session_of("s1")
+        self.assertEqual(b["holds"], [{"member": "lane:opus", "ends": "return",
+                                       "at": s["since"] + ex.SW_DWELL}])
+        self.assertEqual(b["move"]["kind"], "rebind")
+
+    def test_a_hot_member_returns_only_by_drift_up(self):
+        """Forced down from a hot opus (included, not refused): opus cooling
+        mid-window does not pull the session back; its window reset does."""
+        classes_reset(opus_acct(30, resets=True), provider_result("gpt", five_hour=8.0),
+                      kimi_result(five_hour=12.0, weekly=2.0))
+        self.bind()
+        set_opus(cap=96)
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6")
+        self.assertEqual(session_of("s1")["refused"], {}, "heat is not a refusal")
+        set_opus(cap=10)
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(class_pointer(), "lane:opus")
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6", "no return for a member that was hot")
+        _, b = self.bind()
+        self.assertEqual(b["holds"][0]["member"], "lane:opus")
+        self.assertEqual(b["holds"][0]["ends"], "drift-up")
+        self.assertIsNotNone(b["holds"][0]["at"], "the next reset of opus's windows")
+        set_opus(fh_reset="2099-07-28T23:00:00Z")
+        self.assertEqual(bound_member("s1"), "lane:opus")
+        self.assertEqual(session_of("s1")["move"]["kind"], "drift-up")
+
+    def test_a_member_that_admits_but_is_not_the_pointer_is_kept(self):
+        """opus refused, then admits on money while kimi's allowance is open:
+        kimi is the pointer, so the session stays; opus's refusal is kept, and
+        the hold names what holds the session now: money waits for
+        allowance (funding), with no time."""
+        cfg = pay_cfg(opus=[POT_A])
+        classes_reset(opus_acct(30, resets=True), kimi_result(), cfg=cfg)
+        self.bind()
+        with T.lock:
+            T.state[ACCT_A] = opus_spent(credits=False)
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "kimi/kimi-k3")
+        self.assertIn("lane:opus", session_of("s1")["refused"])
+        with T.lock:
+            T.state[ACCT_A] = opus_spent()
+        self.assertEqual(class_pointer(), "kimi/kimi-k3")
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "kimi/kimi-k3")
+        self.assertIn("lane:opus", session_of("s1")["refused"])
+        _, b = self.bind()
+        self.assertEqual(b["holds"][0], {"member": "lane:opus", "ends": "funding", "at": None})
+
+    def test_a_hot_pass_keeps_the_return(self):
+        """opus refuses (100), then admits hot (90: the pointer passes over
+        it) for a pass, then cools (20) in the same window: the refusal is
+        still noted, so the session returns once opus is the pointer, without
+        waiting for a window reset."""
+        classes_reset(opus_acct(30, resets=True), kimi_result(), cfg=pay_cfg())
+        self.bind()
+        set_opus(cap=100)
+        self.assertEqual(bound_member("s1"), "kimi/kimi-k3")
+        self.assertIn("lane:opus", session_of("s1")["refused"])
+        set_opus(cap=90)
+        self.assertNotEqual(class_pointer(), "lane:opus", "hot: not the first choice")
+        self.assertIn("lane:opus", session_of("s1")["refused"], "kept through the hot pass")
+        _, b = self.bind()
+        self.assertEqual(b["holds"][0], {"member": "lane:opus", "ends": "first-choice", "at": None},
+                         "hot on allowance: the return waits on it")
+        set_opus(cap=20)
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(class_pointer(), "lane:opus")
+        self.assertEqual(bound_member("s1"), "lane:opus")
+
+    def test_a_hold_on_a_member_that_still_refuses_names_no_time(self):
+        """Two hours after the rebind opus still reads no: the hold waits on
+        opus (first-choice), and names no time, let alone one long past."""
+        self.paid_pair()
+        self.refuse_opus()
+        age_moves("s1", seconds=7200)
+        _, b = self.bind()
+        self.assertEqual(route_check("frontier/lane:opus", ACCT_A)["check"], "no")
+        self.assertEqual(b["holds"], [{"member": "lane:opus", "ends": "first-choice", "at": None}])
+
+    def test_a_due_return_names_no_past_time(self):
+        """The return is due (the dwell has passed) but no pass has run: the
+        hold says return, at the next pass, with no time in the past."""
+        self.paid_pair()
+        self.refuse_opus()
+        self.admit_opus()
+        age_moves("s1")
+        _, b = self.bind()
+        self.assertEqual(b["holds"], [{"member": "lane:opus", "ends": "return", "at": None}])
+
+    def test_allowance_back_with_no_switch_stamp_names_no_time(self):
+        """A session seated on money at bind (last_switch 0) under an
+        included first choice: allowance-back is due at the next pass, not at
+        the epoch plus a dwell."""
+        cfg = pay_cfg(opus=[POT_A], gpt=["gpt/credits"])
+        classes_reset(opus_acct(30, resets=True), gpt_on_credits(), kimi_result(five_hour=100.0),
+                      cfg=cfg)
+        with T.plock:
+            T.preferred["classes"].setdefault("frontier", ex._new_class_state())["pinned"] = "gpt/gpt-5.6"
+        _, b = self.bind()
+        self.assertEqual(b["member"]["id"], "gpt/gpt-5.6")
+        self.assertEqual(b["last_switch"], 0.0)
+        with T.plock:
+            T.preferred["classes"]["frontier"]["pinned"] = None
+        _, b = self.bind()
+        self.assertEqual(class_pointer(), "lane:opus")
+        self.assertEqual(b["holds"], [{"member": "lane:opus", "ends": "allowance-back", "at": None}])
+
+    def test_a_member_with_no_account_is_unroutable(self):
+        """gpt has no account: no rule ends that, so its hold is unroutable,
+        never a return."""
+        classes_reset(opus_acct(30, resets=True), kimi_result(), cfg=pay_cfg())
+        self.bind()
+        set_opus(cap=100)
+        _, b = self.bind()
+        gpt = next(h for h in b["holds"] if h["member"] == "gpt/gpt-5.6")
+        self.assertEqual(gpt, {"member": "gpt/gpt-5.6", "ends": "unroutable", "at": None})
+
+    def test_a_bind_below_a_refusing_member_returns_too(self):
+        """A session bound while the first choice refused sits below it for
+        that refusal, as a rebound one does."""
+        cfg = pay_cfg(opus=[POT_A], gpt=["gpt/credits"])
+        classes_reset(opus_spent(credits=False), gpt_on_credits(), kimi_result(five_hour=100.0),
+                      cfg=cfg)
+        _, b = self.bind()
+        self.assertEqual(b["member"]["id"], "gpt/gpt-5.6")
+        self.assertEqual(b["move"], {"kind": "bind", "from": None, "then": None})
+        self.assertIn("lane:opus", b["refused"])
+        self.admit_opus()
+        age_moves("s1")
+        ex.compute_preferred(T)
+        self.assertEqual(bound_member("s1"), "lane:opus")
+
+    def test_the_preview_reports_the_return(self):
+        self.paid_pair()
+        self.refuse_opus()
+        self.admit_opus()
+        age_moves("s1")
+        with T.plock:
+            money = T.money
+        prev = ex._session_preview(T, "money", money)
+        [mv] = prev["session_moves"]
+        self.assertEqual((mv["session"], mv["from"], mv["to"], mv["kind"]),
+                         ("s1", "gpt/gpt-5.6", "lane:opus", "return"))
+        self.assertTrue(mv["reason"].startswith("return: lane:opus paid"), mv["reason"])
+        self.assertEqual(bound_member("s1"), "gpt/gpt-5.6", "a preview moves nothing")
+
+    def test_refused_survives_a_restart(self):
+        self.paid_pair()
+        self.refuse_opus()
+        with T.plock:
+            saved = json.loads(json.dumps(T.preferred))
+        out = ex._migrate_state(saved, ex._lane_names, ["frontier"])
+        s = out["classes"]["frontier"]["sessions"]["s1"]
+        self.assertIn("lane:opus", s["refused"])
+        self.assertEqual(s["move"]["kind"], "rebind")
 
 
 class TestPaySettings(PayBase):

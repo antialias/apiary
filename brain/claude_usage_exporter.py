@@ -3266,6 +3266,15 @@ def _migrate_state(d, lane_names, class_names=(), provider_ids=()):
                         "marks": s.get("marks") if isinstance(s.get("marks"), dict) else {},
                         "pay_settings": (s["pay_settings"] if isinstance(s.get("pay_settings"), str)
                                          else None)}
+                    # The refusals this session sits below (_note_refused): a
+                    # restart must not forget them, or the return never comes.
+                    refused = s.get("refused")
+                    if isinstance(refused, dict):
+                        st["sessions"][sid]["refused"] = {
+                            m: float(at) for m, at in refused.items()
+                            if isinstance(m, str) and isinstance(at, (int, float))}
+                    if isinstance(s.get("move"), dict):
+                        st["sessions"][sid]["move"] = s["move"]
         out["classes"][cn] = st
     out["providers"] = {}
     old_prov = d.get("providers") if isinstance(d.get("providers"), dict) else {}
@@ -4523,9 +4532,10 @@ _BASES = ("fresh", "unknown", "stale")
 def _class_pointer(cls, verdicts, pay_order):
     """The per-class pointer: what a NEW session binds to. Stateless —
     recomputed every cycle. Only NEW sessions consume it (priority is
-    re-honored at every session boundary), and a session on money once when
-    the owner changes the class's pay settings (repay), so pointer movement is
-    not a flap.
+    re-honored at every session boundary), a session on money once when
+    the owner changes the class's pay settings (repay), and a session a
+    refusal moved once the member that refused is the pointer again (the
+    return, at most once a dwell), so pointer movement is not a flap.
 
     Only a member whose verdict is included or paid is eligible (quota-model
     50 §2.3); capacity is the dial check's, this ranks.
@@ -4680,19 +4690,181 @@ def _class_pay_settings(cls, ctx):
     return hashlib.sha256(json.dumps([routes, order], sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _set_session(t, cls, sid, sess, member_id, reason, now, snap, switch, check, record):
+def _set_session(t, cls, sid, sess, member_id, reason, now, snap, switch, check, record,
+                 kind, verdicts, then=None):
     """Move one session's binding and re-baseline its drift marks, and hand
-    the move, with the destination's dial check, to `record`. Caller holds
-    _plock. Returns True (dirty)."""
+    the move, with the destination's dial check, to `record`. `kind` names
+    the rule that moved it and `then` the reason in a word (the check that
+    refused, for a rebind); both are kept as the session's `move`, which
+    /class-bind hands the proxy, so a reply can say why the session sits
+    where it does without repeating a reason whose end has passed. Every
+    member above the destination whose check is `no` now is noted in
+    `refused` (_note_refused). Caller holds _plock. Returns True (dirty)."""
     record("move", {"class": cls["class"], "session": sid, "from": sess.get("member"),
-                    "to": member_id, "reason": reason, "check": check})
+                    "to": member_id, "reason": reason, "check": check, "kind": kind})
+    sess["move"] = {"kind": kind, "from": sess.get("member"), "then": then}
     sess["member"] = member_id
     sess["reason"] = reason
     sess["since"] = now
     if switch:
         sess["last_switch"] = now
     sess["marks"] = _class_marks(t, cls, member_id, snap)
+    _note_refused(cls, sess, verdicts, now)
     return True
+
+
+def _check_word(c):
+    """A check in one token, for a session's `move.then`: no:<reason>,
+    paid, included; no time, since the time a refusal named is history once
+    the session has moved."""
+    if not c:
+        return "gone"
+    return f"no:{c['reason']}" if c["check"] == "no" else c["check"]
+
+
+# ---- the return after a refusal (quota-model 50 §2.3) ----
+#
+# A session sits below its class's first choice for one of three reasons:
+# heat (forced-down, a reserve ceiling), money (pay order, repay), or a
+# refusal: a member ranked above it read `no` when the session was bound or
+# moved. The first two have their own rules, rationed so a warm member does
+# not pull sessions back and forth (drift-up once per window, the dwell
+# gate). A refusal is not heat: once the member that refused is the class's
+# first choice again (the pointer, whose check admits by construction), the
+# session goes back to it, for chat and images alike. The session remembers
+# which members refused (`refused`: {member id: when}), since nothing in a
+# later reading says why it was moved.
+
+def _note_refused(cls, sess, verdicts, now):
+    """Note in sess["refused"] each member ranked above the session's member
+    (priority order) whose check is `no` now: the session sits below it
+    because it refused. A member already noted keeps its time; one at or
+    below the session's member is dropped. Caller holds _plock."""
+    refused = sess.setdefault("refused", {})
+    above = []
+    for m in cls["members"]:
+        mid = _member_id(m)
+        if mid == sess.get("member"):
+            break
+        above.append(mid)
+        if (_check_of(verdicts, mid) or {}).get("check") == "no" and mid not in refused:
+            refused[mid] = now
+    for mid in [mid for mid in refused if mid not in above]:
+        del refused[mid]  # the session is at or above it now
+
+
+def _prune_refused(cls, sess):
+    """Forget the refusals that no longer place the session: a member gone
+    from the class, and one at or below the session's member. A member that
+    admits again but is not the class's first choice keeps its entry: the
+    pointer passes over a member that is hot or whose reading is stale for a
+    pass or two, and the return waits for it to be the first choice. A heat
+    move of the session (forced-down, a reserve ceiling) keeps them too: it
+    moves the session further from the member that refused, not past it.
+    Returns True if any was dropped. Caller holds _plock."""
+    refused = sess.get("refused")
+    if not refused:
+        return False
+    above = []
+    for m in cls["members"]:
+        mid = _member_id(m)
+        if mid == sess.get("member"):
+            break
+        above.append(mid)
+    drop = [mid for mid in refused if mid not in above]
+    for mid in drop:
+        del refused[mid]
+    return bool(drop)
+
+
+def _return_at(sess):
+    """When the return may fire: SW_DWELL after the session's last move of
+    any kind. A rebind sets no switch stamp, so the dwell is counted from
+    `since` too: a member that refuses on every try then pulls the session
+    back at most once a dwell."""
+    return max(sess.get("since") or 0.0, sess.get("last_switch") or 0.0) + SW_DWELL
+
+
+def _next_reset(t, member, snap):
+    """The soonest reset of a member's windows ahead of now (epoch seconds),
+    the boundary its drift-up waits for; None when no window names one.
+    Caller holds _plock."""
+    now = time.time()
+    ats = []
+    for v in _member_window_resets(t, member, snap).values():
+        at = v if isinstance(v, (int, float)) else _iso_to_epoch(v)
+        if at is not None and at > now:
+            ats.append(at)
+    return min(ats) if ats else None
+
+
+def _session_holds(t, cls, cs, sess, verdicts, pointer, snap, now):
+    """What of the class policy keeps a session off each member ranked above
+    its own (priority order), and when that ends: [{member, ends, at}]. The
+    proxy joins these to its own live reasons in a reply's X-Switch-Why.
+    `at` is a time ahead of now when the move is scheduled for it, else None:
+    a hold never names a time already past.
+      pin            the session is pinned here; ends when the owner unpins;
+      return         the member refused and is the class's first choice now:
+                     the session goes back to it at `at` (None: the next
+                     pass);
+      first-choice   the member refused and is not the class's first choice
+                     because it still refuses, or admits on allowance but is
+                     hot or its reading stale: the return waits for it to be,
+                     on the member's own reasons, so no time. A refused
+                     member that admits on money and is not the pointer is
+                     held by money or the owner, and says so (below);
+      allowance-back the session is on money and the member is the included
+                     pointer: it moves there at `at` (None: the next pass);
+      owner          the session is on money: only a pin or a change to the
+                     class's pay settings (repay) moves it;
+      funding        the member is paid and the session is on allowance:
+                     money waits until allowance cannot serve;
+      drift-up       both are allowance: it moves up at the member's next
+                     window reset (`at`, when a reading names it), if the
+                     member is cool then;
+      unroutable     the member has no check (no account of its route): no
+                     rule of the policy ends that, only the owner's
+                     configuration.
+    Caller holds _plock."""
+    cur = sess.get("member")
+    member_ids = [_member_id(m) for m in cls["members"]]
+    if cur not in member_ids:
+        return []
+    pin = cs.get("pinned")
+    pinned = pin == cur and (_check_of(verdicts, pin) or {}).get("check") not in (None, "no")
+    cur_paid = (_check_of(verdicts, cur) or {}).get("check") == "paid"
+    refused = sess.get("refused") or {}
+    out = []
+    for m in cls["members"]:
+        mid = _member_id(m)
+        if mid == cur:
+            break
+        c = (_check_of(verdicts, mid) or {}).get("check")
+        if pinned:
+            ends, at = "pin", None
+        elif c is None:
+            ends, at = "unroutable", None
+        elif mid in refused and mid == pointer:
+            ends, at = "return", _return_at(sess)
+        elif mid in refused and c in ("no", "included"):
+            # It still refuses, or admits on allowance but the pointer passes
+            # over it (hot, or a stale reading ranked after fresh ones).
+            ends, at = "first-choice", None
+        elif cur_paid:
+            if mid == pointer and c == "included":
+                last = sess.get("last_switch") or 0.0
+                ends, at = "allowance-back", (last + SW_DWELL) if last else None
+            else:
+                ends, at = "owner", None
+        elif c == "paid":
+            ends, at = "funding", None
+        else:
+            ends, at = "drift-up", _next_reset(t, m, snap)
+        if at is not None and at <= now:
+            at = None
+        out.append({"member": mid, "ends": ends, "at": at})
+    return out
 
 
 def _live_session_event(t, what, ev):
@@ -4727,7 +4899,7 @@ def _compute_class_sessions(t, snap, now, ctx, classes, states, record):
     cycle's LANE and pool decisions first (a verdict prefers the incumbent's
     account). With no classes or no sessions this is a no-op.
 
-    Per session, in order:
+    Per session, in order (first its `refused` is pruned, _prune_refused):
       pin      a pin whose member's verdict is not `no` holds every session
                (a pin never grants pay: the verdict is the route's own);
       rebind   the bound member's verdict is `no` (or it is gone): to the
@@ -4738,12 +4910,22 @@ def _compute_class_sessions(t, snap, now, ctx, classes, states, record):
                so allowance can take it back at once). A change is the
                owner's and is made once, so it cannot flap. It applies at the
                pass that sees it: a route that cannot serve then does not pull
-               the session when it later can. A pin holds a session through a
-               change, and the change applies when the pin ends;
+               the session by repay when it later can (one whose check read
+               `no` is a refusal, which the return answers). A pin holds a
+               session through a change, and the change applies when the pin
+               ends;
       dwell    nothing below moves a session inside SW_DWELL;
+      return   the pointer is a member this session sits below because it
+               refused (`refused`, kept by every bind and move,
+               _note_refused): the session goes back to it, SW_DWELL after
+               its last move of any kind (_return_at). The same rule for
+               every request kind and either funding: a refusal is not heat,
+               so neither drift-up's once-per-window ration nor the paid
+               tier's owner-only rule applies to it;
       paid     a session on a paid member moves to the pointer once the
                pointer is included, and never elsewhere: money ends as soon as
-               allowance returns, and within the paid tier only repay moves it;
+               allowance returns, and within the paid tier only repay (or
+               the return above) moves it;
       included forced-down (hard / high+margin / ceiling) and the
                reset-boundary drift-up, comparing effective between included
                members only. An included member whose effective is unknown is
@@ -4779,11 +4961,12 @@ def _compute_class_sessions(t, snap, now, ctx, classes, states, record):
         pin_ok = pin in member_ids and (_check_of(verdicts, pin) or {}).get("check") not in (None, "no")
         for sid, sess in cs["sessions"].items():
             cur = sess.get("member")
+            dirty |= _prune_refused(cls, sess)
             if pin_ok:
                 if cur != pin:
                     dirty |= _set_session(t, cls, sid, sess, pin, f"pinned to {pin}",
                                           now, snap, switch=True, check=_check_of(verdicts, pin),
-                                          record=record)
+                                          record=record, kind="pin", verdicts=verdicts, then="pin")
                 elif (_repays(_check_of(verdicts, cur), sess.get("pay_settings"), pay_now)
                       and pointer and pointer != cur):
                     record("held", {"class": cname, "session": sid, "member": cur,
@@ -4802,23 +4985,40 @@ def _compute_class_sessions(t, snap, now, ctx, classes, states, record):
                     why = "gone" if cur not in member_ids else _check_text(cur_check)
                     dirty |= _set_session(t, cls, sid, sess, pointer, f"rebind: {cur} {why}",
                                           now, snap, switch=False,
-                                          check=_check_of(verdicts, pointer), record=record)
+                                          check=_check_of(verdicts, pointer), record=record,
+                                          kind="rebind", verdicts=verdicts,
+                                          then=_check_word(cur_check))
                 continue
             if _repays(cur_check, seated, pay_now):
                 if pointer and pointer != cur:
                     dirty |= _set_session(t, cls, sid, sess, pointer,
                                           f"repay: pay settings changed, leaving paid {cur}",
                                           now, snap, switch=False,
-                                          check=_check_of(verdicts, pointer), record=record)
+                                          check=_check_of(verdicts, pointer), record=record,
+                                          kind="repay", verdicts=verdicts, then="pay-settings")
                 continue
             if (now - sess.get("last_switch", 0)) < SW_DWELL:
+                continue
+            if (pointer and pointer != cur and pointer in (sess.get("refused") or {})
+                    and now >= _return_at(sess)):
+                # The return (quota-model 50 §2.3): a member that refused is the
+                # class's first choice again. Its dwell counts from the
+                # session's last move of any kind (_return_at); before then the
+                # rules below apply as they would.
+                dirty |= _set_session(t, cls, sid, sess, pointer,
+                                      f"return: {pointer} {_check_text(_check_of(verdicts, pointer))}"
+                                      f" again, refused at {sess['refused'][pointer]:.0f}",
+                                      now, snap, switch=True,
+                                      check=_check_of(verdicts, pointer), record=record,
+                                      kind="return", verdicts=verdicts, then="admits")
                 continue
             if cur_check["check"] == "paid":
                 if pointer and pointer != cur and pointer in effs:
                     dirty |= _set_session(t, cls, sid, sess, pointer,
                                           f"allowance back: {pointer} included, leaving paid {cur}",
                                           now, snap, switch=True,
-                                          check=_check_of(verdicts, pointer), record=record)
+                                          check=_check_of(verdicts, pointer), record=record,
+                                          kind="allowance-back", verdicts=verdicts, then="paid")
                 continue
             eff_cur = effs.get(cur)
             target = reason = None
@@ -4863,8 +5063,11 @@ def _compute_class_sessions(t, snap, now, ctx, classes, states, record):
                 # No acceptable target => the session stays put. Never evict to
                 # nowhere; holding a reserve is not worth dropping a session.
             if target:
+                kind = "reserve" if reason.startswith("reserve:") else "forced"
                 dirty |= _set_session(t, cls, sid, sess, target, reason, now, snap, switch=True,
-                                      check=_check_of(verdicts, target), record=record)
+                                      check=_check_of(verdicts, target), record=record,
+                                      kind=kind, verdicts=verdicts,
+                                      then="reserve" if kind == "reserve" else "hot")
                 continue
             up, marks_changed = _eval_drift_up(t, cls, sess, effs, snap)
             dirty |= marks_changed
@@ -4873,8 +5076,32 @@ def _compute_class_sessions(t, snap, now, ctx, classes, states, record):
                                       f"drift-up: {up} window reset, at {effs[up]:.0f}%"
                                       f" <= {SW_HIGH - SW_MARGIN:.0f}%",
                                       now, snap, switch=True, check=_check_of(verdicts, up),
-                                      record=record)
+                                      record=record, kind="drift-up", verdicts=verdicts,
+                                      then="reset")
     return dirty
+
+
+def _class_pin_state(t, cname):
+    """/class-pin's answer: the class's pin state after the pin is applied,
+    {class, pinned, pointer, sessions: {session: {member, last_move}}}, where
+    the pointer is what a new session binds to with no pin and last_move is
+    the session's last bind or move, {kind, reason, at}: why it was moved
+    then, not a state now. Takes the locks itself."""
+    with t.lock:
+        snap = list(t.state.values())
+    with t.plock:
+        cls = next((c for c in t.classes if c["class"] == cname), None)
+        cs = t.preferred["classes"].get(cname) or _new_class_state()
+        pointer = None
+        if cls:
+            ctx = _policy_ctx(t, snap, time.time())
+            pointer = _class_pointer(cls, _class_verdicts(t, cls, ctx), ctx["money"]["pay_order"])
+        return {"class": cname, "pinned": cs.get("pinned"), "pointer": pointer,
+                "sessions": {sid: {"member": s.get("member"),
+                                   "last_move": {"kind": (s.get("move") or {}).get("kind"),
+                                                 "reason": s.get("reason"),
+                                                 "at": s.get("since")}}
+                             for sid, s in cs["sessions"].items()}}
 
 
 def _bind_class_session(t, cname, sid, now):
@@ -4931,7 +5158,13 @@ def _bind_class_session(t, cname, sid, now):
             sess = {"member": target, "since": now, "last_seen": now,
                     "last_switch": 0.0, "reason": reason,
                     "marks": _class_marks(t, cls, target, snap),
-                    "pay_settings": _class_pay_settings(cls, ctx)}
+                    "pay_settings": _class_pay_settings(cls, ctx),
+                    "move": {"kind": "pin" if reason.startswith("bind: pinned") else "bind",
+                             "from": None, "then": None}}
+            # A member above the one bound that reads `no` now is a refusal
+            # this session sits below: it returns there once that member is
+            # the class's first choice again (_note_refused).
+            _note_refused(cls, sess, verdicts, now)
             cs["sessions"][sid] = sess
             created = True
             log(f"class[{cname}] session {sid[:16]} bound -> {target} ({reason}) "
@@ -4941,10 +5174,20 @@ def _bind_class_session(t, cname, sid, now):
         member = next(m for m in cls["members"] if _member_id(m) == sess["member"])
         entry = dict(member)
         entry["id"] = sess["member"]
+        pointer = _class_pointer(cls, verdicts, ctx["money"]["pay_order"])
+        # `move` is the last move's rule and its reason in a word, `holds`
+        # what of the policy keeps the session off each member above its own
+        # and when that ends (_session_holds): the proxy's X-Switch-Why
+        # states them beside its own live reasons. A session saved before
+        # either was kept has no move.
         return 200, {"class": cname, "session": sid, "member": entry,
                      "route": verdicts[sess["member"]]["route"],
                      "check": _check_of(verdicts, sess["member"]),
                      "reason": sess["reason"], "since": sess["since"],
+                     "last_switch": sess.get("last_switch") or 0.0,
+                     "move": sess.get("move"),
+                     "refused": dict(sess.get("refused") or {}),
+                     "holds": _session_holds(t, cls, cs, sess, verdicts, pointer, snap, now),
                      "created": created, "pinned": bool(cs.get("pinned") == sess["member"])}
 
 
@@ -13406,6 +13649,8 @@ class Handler(BaseHTTPRequestHandler):
 
         /class-pin?class=frontier&member=lane:opus     pin
         /class-pin?class=frontier&member=clear         clear (auto resumes)
+
+        Answers the class's pin state once applied (_class_pin_state).
         """
         t = self.tenant
         if not SWITCH_KEY or not hmac.compare_digest(self.headers.get("X-Switch-Key", ""), SWITCH_KEY):
@@ -13445,7 +13690,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, err)
         log(msg)
         compute_preferred(t)  # apply to bound sessions immediately
-        self._json(200, _preferred_payload(t))
+        self._json(200, _class_pin_state(t, cname))
 
     # ---- runtime document config (#92, ui-revamp §6): /classes + /consumers --
 

@@ -28,7 +28,8 @@ func clientHeaderNames(h map[string][]string) string {
 }
 
 // (E0-1) Healthy non-stream hop: one upstream attempt, exact spliced body out,
-// exact upstream bytes back to the client.
+// exact upstream bytes back to the client. The one header a class reply adds
+// is X-Switch-Why (why.go).
 func TestE0HealthyClassHopByteIdentical(t *testing.T) {
 	h, restore := newE2EClass(t)
 	defer restore()
@@ -52,7 +53,7 @@ func TestE0HealthyClassHopByteIdentical(t *testing.T) {
 	if string(b) != wantIn {
 		t.Fatalf("client bytes drifted:\n got %q\nwant %q", b, wantIn)
 	}
-	if got := clientHeaderNames(resp.Header); got != "Content-Length,Content-Type,Date" {
+	if got := clientHeaderNames(resp.Header); got != "Content-Length,Content-Type,Date,X-Switch-Why" {
 		t.Fatalf("client header name set drifted: %s", got)
 	}
 	select {

@@ -1360,6 +1360,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// annotate it. Its readings and records are taken above, like any hop's;
 		// its head was scored at the head site, and the door settles a 200's
 		// health row once it has read the image (hpImagesScore).
+		tn.stampWhy(resp.Header, resp.StatusCode, cc)
 		trace.headers(resp.Header)
 		return resp, nil
 	}
@@ -1413,6 +1414,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if cc := info.classCtx; cc != nil && !wantsStream(cc.origBody) {
 			appendResponseNote(out, cc.note)
 		}
+		tn.stampWhy(out.Header, out.StatusCode, info.classCtx)
 		trace.headers(out.Header)
 		return out, nil
 	}
@@ -1455,6 +1457,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			appendResponseNote(resp, cc.note)
 		}
 	}
+	tn.stampWhy(resp.Header, resp.StatusCode, info.classCtx)
 	trace.headers(resp.Header)
 	return resp, nil
 }

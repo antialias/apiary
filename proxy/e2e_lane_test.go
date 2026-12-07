@@ -127,6 +127,7 @@ type e2eEnv struct {
 	bind503      atomic.Value      // string: force /class-bind 503 (no member has an account) with this body
 	bindCalls    atomic.Int64      // how many /class-bind requests arrived
 	bindReason   atomic.Value      // string: the /class-bind `reason` ("" = "bind: pointer")
+	bindFacts    atomic.Value      // map[string]any: more /class-bind fields (since, move, refused, holds)
 	// imageMembers (C4): when non-nil the fake brain also serves the image
 	// door's class, "image" (request_kind image), beside the chat class:
 	// on /preferred, with its routes, and on /class-bind, sticky per session
@@ -524,11 +525,17 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 			// The real brain's shape (_class_bind): the configured member,
 			// its route beside it, never inside it; the live view (route,
 			// incumbent, checks) is /preferred's.
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			ans := map[string]any{
 				"class": cname, "session": sid, "member": member,
 				"route":  withRoute(name, member)["route"],
 				"reason": reason, "since": 0, "created": created,
-			})
+			}
+			if f, _ := env.bindFacts.Load().(map[string]any); f != nil {
+				for k, v := range f {
+					ans[k] = v
+				}
+			}
+			_ = json.NewEncoder(w).Encode(ans)
 		case r.URL.Path == tpath("/reports") && r.Method == http.MethodPost:
 			if r.Header.Get("X-Switch-Key") != "e2e-key" {
 				w.WriteHeader(401)

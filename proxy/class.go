@@ -180,6 +180,8 @@ type classRoute struct {
 	// RoundTrip must hand that response out untouched (no translate, no scale).
 	pinned        bool
 	pinFact       bool   // the brain pinned the session (68 §4.4), health armed or not; session facts only, never routing
+	bindStale     bool   // the binding came from the cache because the brain could not be asked (X-Switch-Why's stale=)
+	refusedOut    bool   // the quota walk ran out and the reply is the last member's refusal (X-Switch-Why's refused=)
 	hopKind       string // bound | pinned | detour | ranked | forced | probe | none
 	routeReason   string // "" | health:probe | health:ramp | health:detour | health:ranked | health:forced-single | health:fallback | health:exhausted
 	walked        string
@@ -306,6 +308,7 @@ func memberRatio(m classMemberPref) float64 {
 type classBind struct {
 	member                     classMemberPref
 	reason                     string
+	facts                      bindFacts // the brain's account of the binding (why.go)
 	pinned                     *bool
 	servedMember, servedReason string
 	fetchedAt                  time.Time
@@ -411,13 +414,14 @@ func (tn *tenant) bindClassMember(class, session string) (classMemberPref, strin
 		Reason  string          `json:"reason"`
 		Pinned  *bool           `json:"pinned"`
 		Created bool            `json:"created"`
+		bindFacts
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil || d.Member.ID == "" {
 		return stale()
 	}
 	tn.bindMu.Lock()
 	prev, hadPrev := tn.bindCache[key]
-	nb := classBind{member: d.Member, reason: d.Reason, fetchedAt: time.Now(), memberSince: prev.memberSince, pinned: d.Pinned, servedMember: prev.servedMember, servedReason: prev.servedReason}
+	nb := classBind{member: d.Member, reason: d.Reason, facts: d.bindFacts, fetchedAt: time.Now(), memberSince: prev.memberSince, pinned: d.Pinned, servedMember: prev.servedMember, servedReason: prev.servedReason}
 	if hadPrev && prev.member.ID != d.Member.ID {
 		nb.memberSince = time.Now() // an observed re-point — PR5's binding instant
 	}
@@ -433,10 +437,12 @@ func (tn *tenant) bindClassMember(class, session string) (classMemberPref, strin
 	if hadPrev && prev.member.ID != d.Member.ID {
 		// The brain re-pointed this session (forced-down / drift-up / pin) and
 		// we just observed it — the one place a background move becomes visible.
+		// Observed late, the brain's reason is history: the line states its
+		// rule and reason then apart from the left member's check now.
 		st.mu.Lock()
 		st.switches++
 		st.mu.Unlock()
-		tn.announceClassSwitch(class, session, prev.member.ID, d.Member.ID, d.Reason)
+		tn.announceBindMove(class, session, prev.member.ID, d.Member.ID, d.Reason, d.bindFacts)
 	}
 	return d.Member, d.Reason, stateRouted, "", nil
 }
@@ -1124,7 +1130,7 @@ func (tn *tenant) routeClass(ce *registryEntry, sess string, q classReq, hdr htt
 		info.classCtx = &classRoute{classReq: q, tenant: tn, class: class, session: sess, member: m,
 			members: members, origHeader: hdr.Clone(),
 			served: newServedHop(class, m, info, eff, reason), scale: info.scale, bindReason: reason,
-			reqID: reqID, pinned: pinned, pinFact: pinFact, hopKind: hk, routeReason: rr, lease: ccLease, boundMember: bound.ID}
+			reqID: reqID, pinned: pinned, pinFact: pinFact, bindStale: bindState == stateStale, hopKind: hk, routeReason: rr, lease: ccLease, boundMember: bound.ID}
 		tn.noteState(laneKey, state)
 		tag := " CLASS[" + class + "→" + m.ID + "] sess=" + fpSess(sess) + " " + state.String() + " check=" + info.check.String()
 		if m.ID != bound.ID {
@@ -1425,6 +1431,8 @@ func (t *failoverTransport) classRoundTripInner(req *http.Request, info reqInfo)
 				_ = resp.Body.Close()
 			}
 			resp = q
+		} else if resp != nil {
+			cc.refusedOut = true // every rung refused: the last refusal goes out as it came
 		}
 	}
 	if healthEnforcedClass(cc.class) {

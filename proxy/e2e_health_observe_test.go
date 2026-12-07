@@ -48,7 +48,7 @@ func TestE2EObserveHealthyHopRecordsAndStaysByteIdentical(t *testing.T) {
 	if string(b) != wantIn {
 		t.Fatalf("client bytes drifted under observe:\n got %q\nwant %q", b, wantIn)
 	}
-	if got := clientHeaderNames(resp.Header); got != "Content-Length,Content-Type,Date,X-Switch-Decision,X-Switch-Health" {
+	if got := clientHeaderNames(resp.Header); got != "Content-Length,Content-Type,Date,X-Switch-Decision,X-Switch-Health,X-Switch-Why" {
 		t.Fatalf("client header name set drifted under observe: %s", got)
 	}
 

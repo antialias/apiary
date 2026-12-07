@@ -665,7 +665,7 @@ func renderChatResponse(w http.ResponseWriter, cw *wireCapture, norm *wireNorm) 
 	if ra := cw.header.Get("Retry-After"); ra != "" {
 		w.Header().Set("Retry-After", ra)
 	}
-	for _, k := range []string{"X-Switch-Decision", "X-Switch-Health"} {
+	for _, k := range []string{"X-Switch-Decision", "X-Switch-Health", "X-Switch-Why"} {
 		if v := cw.header.Get(k); v != "" {
 			w.Header().Set(k, v)
 		}

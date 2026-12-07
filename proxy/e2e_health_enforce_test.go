@@ -96,7 +96,7 @@ func TestE2EEnforceHealthyHopStaysByteIdentical(t *testing.T) {
 	if string(b) != wantIn {
 		t.Fatalf("client bytes drifted under enforce:\n got %q\nwant %q", b, wantIn)
 	}
-	if got := clientHeaderNames(resp.Header); got != "Content-Length,Content-Type,Date,X-Switch-Decision,X-Switch-Health" {
+	if got := clientHeaderNames(resp.Header); got != "Content-Length,Content-Type,Date,X-Switch-Decision,X-Switch-Health,X-Switch-Why" {
 		t.Fatalf("client header name set drifted under enforce: %s", got)
 	}
 	waitRing(t, hs, "lane:fable", 1)
