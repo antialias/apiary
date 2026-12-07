@@ -160,7 +160,13 @@ func nearestWordsFor(ns []nearestSize, n int) string {
 			if s.Unit != "" && !plainCreditUnits[s.Unit] {
 				unit = s.Unit
 			}
-			w += " (" + fmtNum(*s.Price) + " " + unit
+			amount := func(v float64) string { return fmtNum(v) }
+			if s.Unit == "usd" {
+				amount = fmtUSD
+				w += " (" + amount(*s.Price)
+			} else {
+				w += " (" + amount(*s.Price) + " " + unit
+			}
 			if n > 1 {
 				w += " each"
 			}
@@ -168,7 +174,7 @@ func nearestWordsFor(ns []nearestSize, n int) string {
 				w += " at " + s.Quality
 			}
 			if n > 1 {
-				w += ", " + fmtNum(*s.Price*float64(n)) + " for " + strconv.Itoa(n)
+				w += ", " + amount(*s.Price*float64(n)) + " for " + strconv.Itoa(n)
 			}
 			w += ")"
 		}
@@ -178,3 +184,6 @@ func nearestWordsFor(ns []nearestSize, n int) string {
 }
 
 func fmtNum(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
+
+// fmtUSD is a dollar amount to the hundredth of a cent: "$0.0504".
+func fmtUSD(f float64) string { return "$" + strconv.FormatFloat(f, 'f', 4, 64) }

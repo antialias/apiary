@@ -669,7 +669,7 @@ func payingFrom(tier, provider string, st *acctStanding) *sfPaying {
 	return p
 }
 
-var providerTitles = map[string]string{"anthropic": "Anthropic", "gpt": "OpenAI", "openai": "OpenAI", "kimi": "Kimi", "runway": "Runway"}
+var providerTitles = map[string]string{"anthropic": "Anthropic", "gpt": "OpenAI", "openai": "OpenAI", "kimi": "Kimi", "runway": "Runway", "google": "Google"}
 
 // providerTitle is a provider id as a name; "" for one this proxy has no name
 // for (an unknown id is not echoed).

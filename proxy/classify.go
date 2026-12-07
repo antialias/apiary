@@ -83,7 +83,8 @@ func (o hopOutcome) settled() bool { return o.final && o.phase == "post_head" }
 
 // memberWireName discriminates the §3 row families by the wire that serves a
 // member: "anthropic" (lane), else the wire's own name (wire.name: "codex"
-// translated, "bearer" kimi, "runway" its asynchronous task, "local"), and
+// translated, "bearer" kimi, "runway" its asynchronous task, "google" its
+// paid call, "local"), and
 // "other" for a provider not configured here.
 func memberWireName(m classMemberPref) string {
 	if m.Kind == "anthropic" {
@@ -178,7 +179,7 @@ func classify(m classMemberPref, ctx context.Context, resp *http.Response, err e
 		case sc >= 400:
 			out.row, out.sig, out.ladder, out.evidence = "8", sigClient, ladderStop, evNone
 		}
-	case "bearer", "runway":
+	case "bearer", "runway", "google":
 		if sc >= 500 {
 			out.row, out.sig, out.cause, out.ladder, out.evidence = "11", sigDegraded, "http_5xx", ladderDetour, evDeg
 		}
