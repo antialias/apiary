@@ -9,7 +9,7 @@ RUN pip install --no-cache-dir --root-user-action=ignore cryptography==45.0.4
 # key, and one dir per tenant (its classes.json among its files); mount a volume there.
 WORKDIR /creds
 WORKDIR /app
-COPY claude_usage_exporter.py credstore.py tenancy.py notices.py brain.py classes.example.json ./
+COPY claude_usage_exporter.py credstore.py tenancy.py notices.py probe_detector.py brain.py classes.example.json ./
 COPY providers/ ./providers/
 # `docker compose exec brain accounts …`: the self-hosted edition's way to add, sign in, list,
 # order and remove accounts (accounts.py), since the brain serves no page.

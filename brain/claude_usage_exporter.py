@@ -125,6 +125,7 @@ from providers import (PROVIDERS, ROUTES, EVENT_ROW_ANNOTATORS, FORECAST_RESULT_
 import credstore  # noqa: E402 — the sealed store every tenant file goes through
 import notices  # noqa: E402 — the prepaid "needs payment" notices
 import tenancy  # noqa: E402 — Tenant and the registry
+import probe_detector  # noqa: E402 — judgement-probe standing (POST /probes)
 
 PORT = int(os.environ.get("PORT", "9115"))
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "300"))
@@ -345,6 +346,8 @@ def _tenant_fresh(tid, name, lan, tap, dir_):
     t.holds = {}
     t.limit_holds = {}
     t.served = _served_fresh()
+    t.probes_lock = threading.Lock()
+    t.probes = _probes_fresh()
     # 69 §6.6's counters: {(provider, program): n} events read, {(provider,
     # why): n} polls with events unread; {selection: n} unpriced in the burn.
     t.events_counts = {"read": {}, "unread": {}}
@@ -381,6 +384,7 @@ def _tenant_boot(t):
         f"{'on' if t.notices.bridged and notices.bridge_url() else 'off'})")
     t.notices.start()
     _sizing_load(t)
+    _probes_load(t)
     log(f"{t.id}: consumers: {len(t.consumers)} configured ({t.consumers_file})")
 
 
@@ -1905,11 +1909,19 @@ def _load_ledger(t):
 
 
 def _ledger_append(t, lines):
-    """Append encoded lines to LEDGER_FILE, starting on a line boundary: a
+    """Append encoded lines to LEDGER_FILE (_append_lines). Raises OSError.
+    Caller holds _ledger_lock."""
+    _append_lines(t.ledger_file, lines, "ledger")
+
+
+def _append_lines(path, lines, what, undo=False):
+    """Append encoded lines to a JSONL file, starting on a line boundary: a
     partial line at the end (an append that failed part-way) is cut first,
     so it cannot join the next line into one unreadable line. Raises OSError.
-    Caller holds _ledger_lock."""
-    with open(t.ledger_file, "ab+") as f:
+    With `undo`, an append that fails is cut back off before the OSError is
+    raised, so the file holds all of `lines` or none of them, after a restart
+    as before one (the ledger keeps what it wrote: a resend dedupes by id)."""
+    with open(path, "ab+") as f:
         end = f.seek(0, os.SEEK_END)
         cut = end
         while cut > 0:
@@ -1924,11 +1936,22 @@ def _ledger_append(t, lines):
                 break
             cut -= step
         if cut != end:
-            log(f"WARN ledger: cut {end - cut} bytes of a partial line at the end of {t.ledger_file}")
+            log(f"WARN {what}: cut {end - cut} bytes of a partial line at the end of {path}")
             f.truncate(cut)
-        f.write(b"".join(lines))
-        f.flush()
-        os.fsync(f.fileno())
+        try:
+            f.seek(cut)
+            f.write(b"".join(lines))
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError:
+            if not undo:
+                raise
+            try:
+                f.truncate(cut)
+                os.fsync(f.fileno())
+            except OSError as e:
+                log(f"WARN {what}: a failed append to {path} could not be cut back off: {e}")
+            raise
 
 
 def ledger_accept(t, entries, roster, now):
@@ -5678,6 +5701,12 @@ def _preferred_payload(t):
       notices:    {enabled, why, accounts {account: {state, since, name,
                   serves, billing_url, pace, classes, sent}}} — the prepaid
                   "needs payment" notices (notices.py), every prepaid account
+      probes:     {threshold, max_age_s, standing [{account, lane, state, by,
+                  why, threshold, cusum, recovery, battery, recent_runs, runs,
+                  last_run, window}],
+                  lanes {lane: pooled standing}, unreadable_lines} — the
+                  judgement probes' standing (_probes_payload); read by no
+                  decision yet
     The proxy joins a scoped window to a lane only through lane_rules[].scope, and
     a header token to a window only through the window's aliases: by meaning,
     never by a name substring."""
@@ -5757,6 +5786,7 @@ def _preferred_payload(t):
     # The prepaid notices (notices.py): every prepaid account's state, what it
     # serves, where it is paid, and each notice sent.
     p["notices"] = t.notices.payload(_notices_views(t, ctx, now))
+    p["probes"] = _probes_payload(t, now)
     return p
 
 
@@ -12631,6 +12661,272 @@ def _auth_providers_payload(t, now):
     return {"providers": out}
 
 
+# ---- POST /probes: judgement-probe runs and each target's standing ----------------
+# A probe runner (one per install, its own) runs short scripted coding sessions pinned
+# to one account, model and effort, scores each with a rule, and posts the verdict
+# here. The brain keeps the record (an append-only <tenant dir>/probes.jsonl, read
+# back at boot), runs probe_detector over each (account, lane) in arrival order, and
+# publishes the standing in /preferred `probes` and the claude_probe_* series. Item
+# ids are data: the brain sees an id and its three calibrated numbers, never an
+# item's content. No decision reads the standing yet: _compute_lane and the class
+# pass are untouched by it.
+
+PROBES_POST_MAX = 100  # runs per POST
+_PROBE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_PROBE_ITEM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_PROBE_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")
+_PROBE_NUMBER_MAX = 1e12  # above any epoch second, run length or count a run carries
+_PROBE_TOKEN_KINDS = ("input", "cache_read", "cache_creation", "output")
+_PROBE_SECONDS_LE = (15, 30, 60, 120, 240, 420)
+# The run's keys: what a runner must send, and what it may.
+_PROBE_REQUIRED = ("account", "model", "effort", "item", "verdict", "at", "battery")
+_PROBE_OPTIONAL = ("p", "q_effort", "q_model", "signature_chars", "elapsed_s", "tokens",
+                   "cc_version", "claude_md_sha")
+
+
+def _probes_fresh():
+    """A tenant's probe state, empty. Guarded by t.probes_lock.
+      targets    (account, lane) -> probe_detector.Detector
+      pooled     lane -> a Detector over every account's runs on it (the model's standing)
+      runs       (account, lane, model, effort, item, verdict) -> count
+      tokens     (account, lane, kind) -> count
+      seconds    lane -> {"le": [count per _PROBE_SECONDS_LE bucket], "sum", "count"}
+      signature  (account, lane) -> the recent runs' thinking-signature lengths
+      items      (item, lane) -> the latest {p, q_effort, q_model} posted with it
+      unreadable lines of probes.jsonl that could not be read back"""
+    return {"targets": {}, "pooled": {}, "runs": {}, "tokens": {}, "seconds": {},
+            "signature": {}, "items": {}, "unreadable": 0}
+
+
+def _probe_number(v, lo=0, hi=_PROBE_NUMBER_MAX):
+    """A finite number in [lo, hi]. Compared, never converted: an integer too large
+    for a float (JSON allows one) is out of range, not an OverflowError."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and lo <= v <= hi
+
+
+def probe_run_problem(run, roster, now):
+    """Why a posted run is refused, or None. `roster` is {account: provider}; a run
+    names one of the tenant's Anthropic accounts and a model one of its lanes
+    matches. A stored run read back at boot passes roster None: the account and
+    the lane are what they were when it was taken."""
+    if not isinstance(run, dict):
+        return "a run must be an object"
+    missing = [k for k in _PROBE_REQUIRED if k not in run]
+    if missing:
+        return f"missing {', '.join(missing)}"
+    extra = sorted(set(run) - set(_PROBE_REQUIRED) - set(_PROBE_OPTIONAL))
+    if extra:
+        return f"unknown keys {', '.join(extra)}"
+    if not isinstance(run["account"], str) or not isinstance(run["model"], str):
+        return "account and model must be strings"
+    if not _PROBE_MODEL_RE.match(run["model"]):
+        return "model must be a model id: lowercase letters, digits, dots and hyphens, at most 64"
+    if roster is not None and roster.get(run["account"]) != "anthropic":
+        return "account must be one of this tenant's Anthropic accounts"
+    if roster is not None and _sizing_lane_cfg(run["model"])["lane"] == "default":
+        return "model must be one a lane matches"
+    if run["effort"] not in _PROBE_EFFORTS:
+        return f"effort must be one of {', '.join(_PROBE_EFFORTS)}"
+    if not isinstance(run["item"], str) or not _PROBE_ITEM_RE.match(run["item"]):
+        return "item must be a lowercase id: letters, digits and hyphens, at most 64"
+    if run["verdict"] not in probe_detector.VERDICTS:
+        return f"verdict must be one of {', '.join(probe_detector.VERDICTS)}"
+    if not _probe_number(run["at"]) or run["at"] > now + 300:
+        return "at must be the run's epoch seconds, not in the future"
+    if not isinstance(run["battery"], int) or isinstance(run["battery"], bool) or not 1 <= run["battery"] <= 1000:
+        return "battery must be the count of items the runner cycles through (1 to 1000)"
+    why = probe_detector.calibration_problem(run)
+    if why:
+        return why
+    for k in ("signature_chars", "elapsed_s"):
+        if k in run and not _probe_number(run[k]):
+            return f"{k} must be a number >= 0"
+    tok = run.get("tokens")
+    if tok is not None and (not isinstance(tok, dict) or set(tok) - set(_PROBE_TOKEN_KINDS)
+                            or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                                       and v <= _PROBE_NUMBER_MAX for v in tok.values())):
+        return f"tokens must be {{{', '.join(_PROBE_TOKEN_KINDS)}}}, each a count"
+    for k in ("cc_version", "claude_md_sha"):
+        if k in run and not (isinstance(run[k], str) and len(run[k]) <= 64):
+            return f"{k} must be a string of at most 64 characters"
+    return None
+
+
+def _probe_apply(t, line):
+    """Fold one stored run (a probes.jsonl line: the run, its lane and when it
+    was received) into the tenant's probe state. Caller holds t.probes_lock."""
+    pr = t.probes
+    acct, lane = line["account"], line["lane"]
+    key = (acct, lane)
+    pr["targets"].setdefault(key, probe_detector.Detector()).add(line)
+    pooled = pr["pooled"].setdefault(lane, probe_detector.Detector())
+    # It sees every account's runs on the lane: its h grows with them, so its false
+    # alarms come no more often in days than one account's (probe_detector.pooled_h).
+    pooled.h = probe_detector.pooled_h(sum(1 for _, ln in pr["targets"] if ln == lane))
+    pooled.add(line)
+    rk = (acct, lane, line["model"], line["effort"], line["item"], line["verdict"])
+    pr["runs"][rk] = pr["runs"].get(rk, 0) + 1
+    for kind, n in (line.get("tokens") or {}).items():
+        pr["tokens"][(acct, lane, kind)] = pr["tokens"].get((acct, lane, kind), 0) + n
+    if line.get("elapsed_s") is not None:
+        h = pr["seconds"].setdefault(lane, {"le": [0] * len(_PROBE_SECONDS_LE), "sum": 0.0, "count": 0})
+        for i, le in enumerate(_PROBE_SECONDS_LE):
+            if line["elapsed_s"] <= le:
+                h["le"][i] += 1
+        h["sum"] += line["elapsed_s"]
+        h["count"] += 1
+    if line.get("signature_chars") is not None:
+        pr["signature"].setdefault(key, deque(maxlen=1000)).append(line["signature_chars"])
+    if line.get("p") is not None:
+        pr["items"][(line["item"], lane)] = {k: line.get(k) for k in ("p", "q_effort", "q_model")}
+
+
+def probes_post(t, runs, now):
+    """Validate every run, append them to probes.jsonl and fold them in: all or
+    none. -> (200, {accepted, standing}) or (400 | 500, {error})."""
+    with t.lock:
+        snap = list(t.state.values())
+    roster = _account_roster(t, snap)
+    for i, run in enumerate(runs):
+        why = probe_run_problem(run, roster, now)
+        if why:
+            return 400, {"error": f"runs[{i}]: {why}"}
+    lines = [dict(run, lane=_sizing_lane_cfg(run["model"])["lane"], received=round(now, 3)) for run in runs]
+    with t.probes_lock:
+        try:
+            _append_lines(t.probes_file, [json.dumps(ln, separators=(",", ":")).encode() + b"\n"
+                                          for ln in lines], "probes", undo=True)
+        except OSError as e:
+            return 500, {"error": f"cannot append the probe record: {e}"}
+        for ln in lines:
+            _probe_apply(t, ln)
+    keys = sorted({(ln["account"], ln["lane"]) for ln in lines})
+    standing = [s for s in _probes_payload(t, now)["standing"] if (s["account"], s["lane"]) in keys]
+    return 200, {"accepted": len(lines), "standing": standing}
+
+
+def _probes_load(t):
+    """Read probes.jsonl back at boot, in order, so every detector is where it
+    was. A line that does not read is logged with its number and counted
+    (/preferred probes.unreadable_lines); a final line without a newline is an
+    append that failed, cut before the next one (_append_lines)."""
+    try:
+        f = open(t.probes_file, "rb")
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        log(f"WARN probes: cannot read {t.probes_file}: {e}")
+        with t.probes_lock:
+            t.probes["unreadable"] += 1
+        return
+    n_ok = 0
+    with f, t.probes_lock:
+        for n, raw in enumerate(f, 1):
+            if not raw.endswith(b"\n"):
+                log(f"WARN probes: {t.probes_file}:{n} has no newline (an append that failed); dropped")
+                break
+            try:
+                line = json.loads(raw.decode("utf-8"))
+                if not isinstance(line, dict) or not isinstance(line.get("lane"), str):
+                    raise ValueError("not a stored run")
+                run = {k: v for k, v in line.items() if k not in ("lane", "received")}
+                why = probe_run_problem(run, None, float("inf"))
+                if why:
+                    raise ValueError(why)
+            except (ValueError, RecursionError) as err:
+                log(f"WARN probes: {t.probes_file}:{n} unreadable ({err}); not counted")
+                t.probes["unreadable"] += 1
+                continue
+            _probe_apply(t, line)
+            n_ok += 1
+    log(f"{t.id}: probes: {n_ok} runs read from {t.probes_file}")
+
+
+def _quantile(xs, q):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    i = (len(xs) - 1) * q
+    lo = int(i)
+    hi = min(lo + 1, len(xs) - 1)
+    return xs[lo] + (xs[hi] - xs[lo]) * (i - lo)
+
+
+def _probes_payload(t, now):
+    """/preferred `probes`: the detector's constants, each (account, lane)'s
+    standing, each lane's pooled standing (every account's runs together: the
+    model's, not an account's), and the lines probes.jsonl could not read back."""
+    with t.probes_lock:
+        pr = t.probes
+        standing = []
+        for (acct, lane), d in sorted(pr["targets"].items()):
+            s = d.standing(now)
+            n = sum(v for k, v in pr["runs"].items() if k[0] == acct and k[1] == lane)
+            standing.append(dict(s, account=acct, lane=lane, runs=n, last_run=d.last_at, window=d.window()))
+        lanes = {lane: dict(d.standing(now), last_run=d.last_at, window=d.window())
+                 for lane, d in sorted(pr["pooled"].items())}
+        unreadable = pr["unreadable"]
+    return {"threshold": probe_detector.H, "max_age_s": probe_detector.MAX_AGE_S,
+            "standing": standing, "lanes": lanes, "unreadable_lines": unreadable}
+
+
+def _probe_metric_lines(t, line, now):
+    """The tenant's claude_probe_* series (their HELP and TYPE are render()'s)."""
+    lines = []
+    payload = _probes_payload(t, now)
+    with t.probes_lock:
+        pr = t.probes
+        runs = dict(pr["runs"])
+        tokens = dict(pr["tokens"])
+        seconds = {lane: {"le": list(h["le"]), "sum": h["sum"], "count": h["count"]}
+                   for lane, h in pr["seconds"].items()}
+        items = dict(pr["items"])
+        sig = {k: list(v) for k, v in pr["signature"].items()}
+    for (acct, lane, model, effort, item, verdict), n in sorted(runs.items()):
+        lines.append(line("claude_probe_runs_total", {"account": acct, "lane": lane, "model": model,
+                                                      "effort": effort, "item": item, "verdict": verdict}, n))
+    lines.append(line("claude_probe_cusum_threshold", {}, payload["threshold"]))
+    lines.append(line("claude_probe_unreadable_lines", {}, payload["unreadable_lines"]))
+    for s in payload["standing"]:
+        base = {"account": s["account"], "lane": s["lane"]}
+        for st in probe_detector.STATES:
+            lines.append(line("claude_probe_standing", dict(base, state=st), int(s["state"] == st)))
+        for hyp in probe_detector.HYPOTHESES:
+            lines.append(line("claude_probe_cusum", dict(base, hypothesis=hyp), s["cusum"][hyp]))
+            lines.append(line("claude_probe_recovery", dict(base, hypothesis=hyp), s["recovery"][hyp]))
+            lines.append(line("claude_probe_low", dict(base, hypothesis=hyp), int(hyp in s["by"])))
+        w = s["window"]
+        lines.append(line("claude_probe_window_runs", base, w["runs"]))
+        lines.append(line("claude_probe_window_good", base, w["good"]))
+        lines.append(line("claude_probe_window_expected", base, w["expected"]))
+        if s["last_run"] is not None:
+            lines.append(line("claude_probe_last_run_timestamp_seconds", base, round(s["last_run"], 3)))
+        recent = sig.get((s["account"], s["lane"]), [])[-s["battery"]:]
+        for q in (0.25, 0.5, 0.75):
+            v = _quantile(recent, q)
+            if v is not None:
+                lines.append(line("claude_probe_signature_chars", dict(base, quantile=str(q)), round(v, 1)))
+    for lane, s in payload["lanes"].items():
+        for st in probe_detector.STATES:
+            lines.append(line("claude_probe_model_standing", {"lane": lane, "state": st}, int(s["state"] == st)))
+        lines.append(line("claude_probe_model_threshold", {"lane": lane}, s["threshold"]))
+    for lane, h in sorted(seconds.items()):
+        for le, n in zip(_PROBE_SECONDS_LE, h["le"]):
+            lines.append(line("claude_probe_run_seconds_bucket", {"lane": lane, "le": str(le)}, n))
+        lines.append(line("claude_probe_run_seconds_bucket", {"lane": lane, "le": "+Inf"}, h["count"]))
+        lines.append(line("claude_probe_run_seconds_sum", {"lane": lane}, round(h["sum"], 3)))
+        lines.append(line("claude_probe_run_seconds_count", {"lane": lane}, h["count"]))
+    for (acct, lane, kind), n in sorted(tokens.items()):
+        lines.append(line("claude_probe_tokens_total", {"account": acct, "lane": lane, "kind": kind}, n))
+    for (item, lane), v in sorted(items.items()):
+        lines.append(line("claude_probe_item_p", {"item": item, "lane": lane}, v["p"]))
+        for hyp in probe_detector.HYPOTHESES:
+            q = v.get(probe_detector.Q_KEY[hyp])
+            if q is not None:
+                lines.append(line("claude_probe_item_q", {"item": item, "lane": lane, "hypothesis": hyp}, q))
+    return lines
+
+
 # ---- metric rendering -------------------------------------------------------
 
 def _esc(v):
@@ -12748,6 +13044,24 @@ def render(tenants):
     helptype("sizing_events_dropped_total", "counter", "Served events dropped from an account's sizing buffer, past its bound.")
     helptype("sizing_samples_retracted_total", "counter", "Samples taken back after their step closed: an event of the step arrived late (late), or a reporter's restart was found in it (proxy_restart).")
     helptype("sizing_events_late_total", "counter", "Served events that arrived after every window they draw had closed past them.")
+    helptype("claude_probe_runs_total", "counter", "Judgement-probe runs posted to POST /probes, by target and item and the verdict its runner's rule gave (good, poor, other; error and skipped are the runner's).")
+    helptype("claude_probe_standing", "gauge", "1 for the (account, lane)'s judgement-probe standing: normal, low (its runs look like a degraded model) or unknown (uncalibrated, or under one battery of runs in max_age_s).")
+    helptype("claude_probe_low", "gauge", "1 while this degraded hypothesis holds the (account, lane) low: effort (two rungs down) or model (the next weaker model).")
+    helptype("claude_probe_cusum", "gauge", "The (account, lane)'s CUSUM for one degraded hypothesis: low at claude_probe_cusum_threshold.")
+    helptype("claude_probe_cusum_threshold", "gauge", "The CUSUM threshold h (a log-likelihood ratio) of one account's detector.")
+    helptype("claude_probe_recovery", "gauge", "While a hypothesis holds the (account, lane) low: the evidence since that its runs look normal. It clears at the threshold.")
+    helptype("claude_probe_model_threshold", "gauge", "The threshold of the lane's pooled detector: h + ln(accounts it pools), so it alarms falsely no more often in days than one account's.")
+    helptype("claude_probe_window_runs", "gauge", "Calibrated good-or-poor runs in the (account, lane)'s trailing battery.")
+    helptype("claude_probe_window_good", "gauge", "Good runs in the trailing battery.")
+    helptype("claude_probe_window_expected", "gauge", "Good runs the trailing battery would have at normal: the sum of its runs' calibrated p.")
+    helptype("claude_probe_last_run_timestamp_seconds", "gauge", "Unix time of the (account, lane)'s newest probe run.")
+    helptype("claude_probe_signature_chars", "gauge", "Thinking-signature length over the trailing battery's runs, by quantile: a reading of how much the model thought.")
+    helptype("claude_probe_model_standing", "gauge", "1 for the lane's standing over every account's runs together: the model's, not one account's.")
+    helptype("claude_probe_run_seconds", "histogram", "Wall time of a probe run.")
+    helptype("claude_probe_tokens_total", "counter", "Tokens the probe runs spent, by kind (input, cache_read, cache_creation, output).")
+    helptype("claude_probe_item_p", "gauge", "The calibrated chance of a good run on this item at the lane's normal setting, as last posted.")
+    helptype("claude_probe_item_q", "gauge", "The calibrated chance of a good run on this item under a degraded hypothesis, as last posted.")
+    helptype("claude_probe_unreadable_lines", "gauge", "Lines of the tenant's probes.jsonl that could not be read back at boot, so are not counted.")
 
     for t in tenants:
         lines.extend(_render_tenant(t))
@@ -12995,6 +13309,7 @@ def _render_tenant(t):
         lines.append(_line("burn_unpriced_total", {"selection": sel}, n))
     lines.extend(_sizing_metric_lines(t))
     lines.extend(_fleet_metric_lines(fleet, t.id))
+    lines.extend(_probe_metric_lines(t, _line, time.time()))
     return lines
 
 
@@ -13140,6 +13455,8 @@ class Handler(BaseHTTPRequestHandler):
             self._doc_reload(md.group(1))
         elif path == "/reports":
             self._reports_post()
+        elif path == "/probes":
+            self._probes_post()
         elif path == "/recheck":
             self._recheck(parsed)
         elif path == "/sizing/burn":
@@ -13400,6 +13717,21 @@ class Handler(BaseHTTPRequestHandler):
         if decisive:
             compute_preferred(t)
         self._json(200, out)
+
+    def _probes_post(self):
+        """POST /probes {"runs": [...]}: judgement-probe runs, each scored by
+        its runner, all taken or none (probes_post). Key-guarded like /reports.
+        200 {accepted, standing}; 400 naming the first refused run."""
+        t = self.tenant
+        if not self._guard():
+            return
+        body = self._read_json_body(max_bytes=DOC_BODY_MAX)
+        if (not isinstance(body, dict) or set(body) != {"runs"} or not isinstance(body["runs"], list)
+                or not 1 <= len(body["runs"]) <= PROBES_POST_MAX):
+            return self._json(400, {"error": f'body must be {{"runs": [1-{PROBES_POST_MAX} runs]}} '
+                                             f"(JSON, <= {DOC_BODY_MAX} bytes)"})
+        code, out = probes_post(t, body["runs"], time.time())
+        self._json(code, out)
 
     def _recheck(self, parsed):
         """POST /recheck?account=<id> — the owner's re-check after a purchase no

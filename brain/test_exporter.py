@@ -18,6 +18,7 @@ import json
 import math
 import os
 import random
+import statistics
 import shutil
 import signal
 import socket
@@ -197,6 +198,7 @@ def reset(*results):
     with T.served_lock:
         T.served = ex._served_fresh()
     reset_sizing()
+    reset_probes()
     T.notices.reset()
     try:
         os.remove(T.state_file)
@@ -236,6 +238,16 @@ def reset_ledger():
             os.remove(f)
         except FileNotFoundError:
             pass
+
+
+def reset_probes():
+    """No probe runs: an empty record and no probes.jsonl."""
+    with T.probes_lock:
+        T.probes = ex._probes_fresh()
+    try:
+        os.remove(T.probes_file)
+    except FileNotFoundError:
+        pass
 
 
 def iso(t):
@@ -19784,6 +19796,393 @@ class TestResetValuation(TestFleetCases):
             self.assertIn(f"# TYPE {fam} {kind}", text)
         c = ex.sizing_payload(T)["constants"]
         self.assertEqual((c["reset_wise"], c["reset_long_s"], c["reset_min_s"]), (0.5, 86400, 3600))
+
+
+# ---- judgement probes: the detector, POST /probes, standing, metrics ----------
+
+import probe_detector as pdet  # noqa: E402
+
+# Two items' calibration, as a runner posts it: one that tells the effort cut apart,
+# one that tells the weaker model apart, and one saturated item that tells neither.
+PROBE_ITEMS = {
+    "item-effort": {"p": 0.7, "q_effort": 0.15, "q_model": 0.65},
+    "item-model": {"p": 0.95, "q_effort": 0.93, "q_model": 0.3},
+    "item-flat": {"p": 0.95, "q_effort": 0.95, "q_model": 0.95},
+}
+
+
+def probe_runs(truth, n_batteries, t0, seed=7, account=ACCT_A, model="claude-opus-4-1", spacing=60):
+    """n batteries of runs over PROBE_ITEMS, each good with the item's `truth` chance."""
+    rng = random.Random(seed)
+    out, at = [], t0
+    for _ in range(n_batteries):
+        for item, cal in PROBE_ITEMS.items():
+            verdict = "good" if rng.random() < cal[truth] else "poor"
+            out.append(dict(cal, account=account, model=model, effort="xhigh", item=item,
+                            verdict=verdict, at=at, battery=len(PROBE_ITEMS)))
+            at += spacing
+    return out
+
+
+class TestProbeDetector(unittest.TestCase):
+    """probe_detector: the CUSUMs, the standing, the run-length simulation."""
+
+    def feed(self, runs, d=None):
+        d = d or pdet.Detector()
+        for r in runs:
+            d.add(r)
+        return d
+
+    def test_smooth_stays_inside(self):
+        self.assertTrue(0 < pdet.smooth(0, 10) < pdet.smooth(5, 5) < pdet.smooth(10, 0) < 1)
+        self.assertAlmostEqual(pdet.smooth(10, 0), 10.5 / 11)
+
+    def test_llr_signs(self):
+        self.assertLess(pdet.llr("good", 0.8, 0.2), 0)
+        self.assertGreater(pdet.llr("poor", 0.8, 0.2), 0)
+        for v in ("other", "error", "skipped"):
+            self.assertEqual(pdet.llr(v, 0.8, 0.2), 0.0)
+
+    def test_normal_runs_stay_normal(self):
+        runs = probe_runs("p", 40, 1000.0)
+        s = self.feed(runs).standing(runs[-1]["at"])
+        self.assertEqual((s["state"], s["by"], s["why"]), ("normal", [], None))
+
+    def test_an_effort_cut_reads_low_by_effort(self):
+        runs = probe_runs("q_effort", 20, 1000.0)
+        s = self.feed(runs).standing(runs[-1]["at"])
+        self.assertEqual((s["state"], s["by"]), ("low", ["effort"]))
+        self.assertGreaterEqual(s["cusum"]["effort"], pdet.H)
+
+    def test_a_weaker_model_reads_low_by_model(self):
+        runs = probe_runs("q_model", 20, 1000.0)
+        s = self.feed(runs).standing(runs[-1]["at"])
+        self.assertEqual(s["state"], "low")
+        self.assertIn("model", s["by"])
+
+    def test_other_carries_no_evidence(self):
+        d = pdet.Detector()
+        d.add(dict(PROBE_ITEMS["item-effort"], verdict="poor", at=1, battery=1))
+        before = dict(d.s)
+        for v in ("other", "error", "skipped"):
+            d.add(dict(PROBE_ITEMS["item-effort"], verdict=v, at=2, battery=1))
+        self.assertEqual(d.s, before)
+
+    def test_a_run_without_q_model_is_no_model_evidence(self):
+        d = pdet.Detector()
+        for i in range(20):
+            d.add({"p": 0.95, "q_effort": 0.5, "verdict": "poor", "at": i, "battery": 1})
+        self.assertEqual(d.s["model"], 0.0)
+        self.assertGreater(d.s["effort"], 0.0)
+
+    def test_clears_only_on_evidence_of_normal(self):
+        """Low takes S >= h; clearing takes R >= h, the evidence since the alarm that the runs
+        look normal. Each good run of item-effort is ln(.7/.15) = 1.54 of it: four are not
+        enough, the fifth clears, and clearing resets both statistics."""
+        cal = PROBE_ITEMS["item-effort"]
+        d = pdet.Detector()
+        at = 1000.0
+        for _ in range(7):  # each poor run adds ln(.85/.3) = 1.04
+            d.add(dict(cal, verdict="poor", at=at, battery=1))
+            at += 60
+        self.assertTrue(d.low["effort"])
+        for n in range(1, 6):
+            d.add(dict(cal, verdict="good", at=at, battery=1))
+            at += 60
+            self.assertEqual(d.low["effort"], n < 5, f"after {n} good runs")
+        s = d.standing(at)
+        self.assertEqual((s["state"], s["cusum"]["effort"], s["recovery"]["effort"]), ("normal", 0.0, 0.0))
+
+    def episode(self, truth, days, seed, then=None, then_days=0):
+        """Feed one target's runs for `days` at `truth` (then `then_days` at `then`) through a
+        Detector, as a runner makes them; -> [(at, low)] after every run."""
+        items = [dict(c, other=0.0) for c in PROBE_ITEMS.values()]
+        rng = random.Random(seed)
+        d, out = pdet.Detector(), []
+        legs = [(truth, 0.0, days)] + ([(then, days, days + then_days)] if then else [])
+        for tr, t0, t1 in legs:
+            for run in pdet.runner(items, tr, rng, t0=t0 * 86400):
+                if run["at"] >= t1 * 86400:
+                    break
+                d.add(run)
+                out.append((run["at"], any(d.low.values())))
+        return out
+
+    def test_a_sustained_cut_stays_low(self):
+        """60 days of a cut at 30 runs a day, twenty times: from the first alarm on, low on at
+        least 95 % of runs, and back to normal under once per 60 days. (These three items rest
+        each hypothesis on one item, so a lucky streak clears one about every 300 days; the
+        lane's real calibration, in the probe runner's tests, holds each episode to this.)"""
+        for truth in ("q_effort", "q_model"):
+            with self.subTest(truth=truth):
+                low = runs = returns = 0
+                for seed in range(20):
+                    lows = [lo for _, lo in self.episode(truth, 60, seed)]
+                    after = lows[lows.index(True):]
+                    low, runs = low + sum(after), runs + len(after)
+                    returns += sum(1 for a, b in zip(after, after[1:]) if a and not b)
+                self.assertGreaterEqual(low / runs, 0.95)
+                self.assertLessEqual(returns, 20)
+
+    def test_normal_is_rarely_low(self):
+        lows = [low for seed in range(20) for _, low in self.episode("p", 60, seed)]
+        self.assertLessEqual(sum(lows) / len(lows), 0.02)
+
+    def test_a_cut_that_ends_clears_within_two_days(self):
+        """Five days of a cut, then normal: the median time back to normal is under two days."""
+        took = []
+        for seed in range(20):
+            ep = self.episode("q_effort", 5, seed, then="p", then_days=30)
+            self.assertTrue(next(low for at, low in reversed(ep) if at < 5 * 86400), "low when the cut ends")
+            took.append(next((at - 5 * 86400) / 86400 for at, low in ep if at >= 5 * 86400 and not low))
+        self.assertLessEqual(statistics.median(took), 2.0, sorted(took))
+
+    def test_unknown_without_calibration_or_recent_runs(self):
+        runs = [dict(r, p=None, q_effort=None, q_model=None) for r in probe_runs("p", 3, 1000.0)]
+        self.assertEqual(self.feed(runs).standing(runs[-1]["at"])["why"], "uncalibrated")
+        runs = probe_runs("q_effort", 20, 1000.0)
+        d = self.feed(runs)
+        s = d.standing(runs[-1]["at"] + pdet.MAX_AGE_S + 1)
+        self.assertEqual((s["state"], s["why"]), ("unknown", "too_few_recent_runs"))
+        self.assertEqual(self.feed(runs[:2]).standing(runs[1]["at"])["why"], "too_few_recent_runs")
+
+    def test_window_is_the_trailing_battery(self):
+        runs = probe_runs("p", 4, 1000.0)
+        w = self.feed(runs).window()
+        self.assertEqual(w["runs"], len(PROBE_ITEMS))
+        self.assertAlmostEqual(w["expected"], sum(c["p"] for c in PROBE_ITEMS.values()))
+        self.assertEqual(w["good"], sum(1 for r in runs[-len(PROBE_ITEMS):] if r["verdict"] == "good"))
+
+    def test_calibration_problem(self):
+        self.assertIsNone(pdet.calibration_problem({}))
+        self.assertIsNone(pdet.calibration_problem({"p": 0.5, "q_model": 0.2}))
+        for bad in ({"p": 1}, {"p": 0.0}, {"p": True}, {"p": "0.5"}, {"q_effort": 0.2}, {"p": 0.5, "q_model": 1.5}):
+            with self.subTest(run=bad):
+                self.assertIsNotNone(pdet.calibration_problem(bad))
+
+    def test_run_lengths(self):
+        """The simulation (Detector fed runner()'s runs): a cut is found far sooner than a false
+        alarm comes, each hypothesis fastest at its own cut, and a fixed seed gives the same
+        numbers."""
+        items = [dict(c, other=0.0) for c in PROBE_ITEMS.values()]
+        h0 = pdet.simulate_arl(items, "p", trials=40)
+        eff = pdet.simulate_arl(items, "q_effort", trials=100)
+        mod = pdet.simulate_arl(items, "q_model", trials=100)
+        self.assertGreater(h0["either"], 50 * max(eff["effort"], mod["model"]))
+        self.assertLess(eff["effort"], eff["model"])
+        self.assertLess(mod["model"], mod["effort"])
+        self.assertEqual(eff, pdet.simulate_arl(items, "q_effort", trials=100))
+
+    def test_true_chances_can_differ_from_the_carried_ones(self):
+        """runner() draws verdicts from an item's `true` chances when it has them: a model truly
+        at p, judged with numbers that put p too high, alarms sooner."""
+        items = [dict(c, other=0.0) for c in PROBE_ITEMS.values()]
+        worse = [dict(it, true={"p": it["p"] - 0.1}) for it in items]
+        self.assertLess(pdet.simulate_arl(worse, "p", trials=40)["either"],
+                        pdet.simulate_arl(items, "p", trials=40)["either"])
+
+    def test_pooled_threshold(self):
+        """A detector over N targets' runs takes h + ln N, and so alarms falsely no more often in
+        days than one target's, where at plain h it would alarm far sooner."""
+        self.assertEqual(pdet.pooled_h(1), pdet.H)
+        self.assertAlmostEqual(pdet.pooled_h(3), pdet.H + math.log(3))
+        items = [dict(c, other=0.0) for c in PROBE_ITEMS.values()]
+        one = pdet.simulate_arl(items, "p", trials=40, seed=2)["either"]
+        plain = pdet.simulate_arl(items, "p", trials=40, seed=2, targets=3)["either"]
+        scaled = pdet.simulate_arl(items, "p", trials=40, seed=2, targets=3, h=pdet.pooled_h(3))["either"]
+        self.assertLess(plain, one / 1.5)
+        self.assertGreater(scaled, one / 1.5)
+
+
+class TestProbesEndpoint(HTTPBase):
+    """POST /probes: key-guarded, all or none; the record, /preferred probes, the metrics."""
+
+    def setUp(self):
+        reset(acct(ACCT_A, 30), acct(ACCT_B, 45))
+        ex.compute_preferred(T)
+        self.addCleanup(reset_probes)
+
+    def post(self, body, key=KEY):
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{tp('/probes')}", method="POST",
+                                   data=json.dumps(body).encode())
+        r.add_header("Content-Type", "application/json")
+        if key:
+            r.add_header("X-Switch-Key", key)
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                b = e.read().decode()
+            return e.code, (json.loads(b) if b else None)
+
+    def run_(self, **kw):
+        r = dict(PROBE_ITEMS["item-effort"], account=ACCT_A, model="claude-opus-4-1", effort="xhigh",
+                 item="item-effort", verdict="good", at=time.time() - 60, battery=3,
+                 signature_chars=4000, elapsed_s=30.5, tokens={"input": 5, "cache_read": 1000,
+                                                               "cache_creation": 200, "output": 300},
+                 cc_version="2.1.339", claude_md_sha="abc123")
+        r.update(kw)
+        return r
+
+    def lines(self):
+        try:
+            with open(T.probes_file) as f:
+                return [json.loads(x) for x in f]
+        except FileNotFoundError:
+            return []
+
+    def test_key_guard(self):
+        self.assertEqual(self.post({"runs": [self.run_()]}, key=None)[0], 401)
+        self.assertEqual(self.post({"runs": [self.run_()]}, key="nope")[0], 401)
+        with mock.patch.object(ex, "SWITCH_KEY", ""):
+            self.assertEqual(self.post({"runs": [self.run_()]})[0], 503)
+        self.assertEqual(self.lines(), [])
+
+    def test_body_shape(self):
+        for body in ({}, {"runs": []}, {"runs": {}}, {"runs": [self.run_()], "x": 1},
+                     {"runs": [self.run_()] * (ex.PROBES_POST_MAX + 1)}, []):
+            with self.subTest(body=str(body)[:60]):
+                self.assertEqual(self.post(body)[0], 400)
+
+    def test_a_refused_run_refuses_the_post(self):
+        for kw, why in ((dict(account="nobody@example.com"), "account"),
+                        (dict(model="gpt-9"), "model"),
+                        (dict(model="Claude-Opus-4-1"), "model must be a model id"),
+                        (dict(model="claude-opus-4-1-" + "x" * 64), "model must be a model id"),
+                        (dict(model='claude-opus-4-1"}'), "model must be a model id"),
+                        (dict(item="x" * 65), "item"),
+                        (dict(item="-leading-hyphen"), "item"),
+                        (dict(at=10 ** 400), "at must"),
+                        (dict(elapsed_s=10 ** 400), "elapsed_s"),
+                        (dict(signature_chars=10 ** 13), "signature_chars"),
+                        (dict(tokens={"input": 10 ** 400}), "tokens"),
+                        (dict(effort="turbo"), "effort"),
+                        (dict(item="Has Spaces"), "item"),
+                        (dict(verdict="great"), "verdict"),
+                        (dict(p=1.0), "p must"),
+                        (dict(p=None, q_model=None), "need p"),
+                        (dict(at=time.time() + 3600), "future"),
+                        (dict(battery=0), "battery"),
+                        (dict(tokens={"input": -1}), "tokens"),
+                        (dict(why="the scorer's words"), "unknown keys why")):
+            with self.subTest(why=why):
+                run = {k: v for k, v in self.run_(**kw).items() if v is not None}
+                code, out = self.post({"runs": [self.run_(), run]})
+                self.assertEqual(code, 400)
+                self.assertIn("runs[1]", out["error"])
+                self.assertIn(why, out["error"])
+        self.assertEqual(self.lines(), [], "all or none")
+        self.assertEqual(ex._probes_payload(T, time.time())["standing"], [])
+
+    def test_accepted_runs_are_kept_and_judged(self):
+        runs = probe_runs("q_effort", 40, time.time() - 20000, spacing=30)
+        code, out = self.post({"runs": runs[:100]})
+        self.assertEqual(code, 200)
+        code, out = self.post({"runs": runs[100:]})
+        self.assertEqual((code, out["accepted"]), (200, len(runs) - 100))
+        self.assertEqual([(s["account"], s["lane"], s["state"]) for s in out["standing"]],
+                         [(ACCT_A, "opus", "low")])
+        stored = self.lines()
+        self.assertEqual(len(stored), len(runs))
+        self.assertEqual({ln["lane"] for ln in stored}, {"opus"})
+        self.assertTrue(all("received" in ln for ln in stored))
+
+        code, pref = self.get("/preferred")
+        pr = pref["probes"]
+        self.assertEqual((pr["threshold"], pr["max_age_s"]), (pdet.H, pdet.MAX_AGE_S))
+        (s,) = pr["standing"]
+        self.assertEqual((s["account"], s["lane"], s["state"], s["runs"]), (ACCT_A, "opus", "low", len(runs)))
+        self.assertIn("effort", s["by"])
+        self.assertEqual(pr["lanes"]["opus"]["state"], "low", "one account's runs are the lane's too")
+
+    def test_a_failed_append_leaves_nothing(self):
+        """All or none across a restart too: an append that fails is cut back off the file, so
+        reading it back finds only what was accepted."""
+        self.assertEqual(self.post({"runs": [self.run_()]})[0], 200)
+        size = os.path.getsize(T.probes_file)
+        want = ex._probes_payload(T, time.time())
+        with mock.patch.object(ex.os, "fsync", side_effect=OSError(28, "No space left on device")):
+            code, out = self.post({"runs": [self.run_(item="item-model", **PROBE_ITEMS["item-model"])] * 3})
+        self.assertEqual(code, 500)
+        self.assertIn("cannot append", out["error"])
+        self.assertEqual(os.path.getsize(T.probes_file), size)
+        self.assertEqual(ex._probes_payload(T, time.time())["standing"], want["standing"])
+        with T.probes_lock:
+            T.probes = ex._probes_fresh()
+        ex._probes_load(T)
+        self.assertEqual(ex._probes_payload(T, time.time())["standing"], want["standing"])
+
+    def test_the_pooled_threshold_grows_with_its_accounts(self):
+        t0 = time.time() - 20000
+        self.assertEqual(self.post({"runs": probe_runs("p", 4, t0)})[0], 200)
+        self.assertEqual(self.get("/preferred")[1]["probes"]["lanes"]["opus"]["threshold"], pdet.H)
+        self.assertEqual(self.post({"runs": probe_runs("p", 4, t0, account=ACCT_B)})[0], 200)
+        pr = self.get("/preferred")[1]["probes"]
+        self.assertAlmostEqual(pr["lanes"]["opus"]["threshold"], round(pdet.pooled_h(2), 3))
+        self.assertEqual({s["threshold"] for s in pr["standing"]}, {pdet.H})
+        self.assertIn(f'claude_probe_model_threshold{{tenant="{T.id}",lane="opus"}} {round(pdet.pooled_h(2), 3)}',
+                      ex.render([T]))
+
+    def test_standing_moves_no_lane(self):
+        """No gating in this cut: a low standing changes no routing decision."""
+        before = {ln: s["account"] for ln, s in self.get("/preferred")[1]["lanes"].items()}
+        self.assertEqual(self.post({"runs": probe_runs("q_effort", 20, time.time() - 20000, spacing=30)[:100]})[0], 200)
+        ex.compute_preferred(T)
+        after = {ln: s["account"] for ln, s in self.get("/preferred")[1]["lanes"].items()}
+        self.assertEqual(after, before)
+
+    def test_read_back_at_boot(self):
+        runs = probe_runs("q_model", 6, time.time() - 20000, spacing=30)
+        self.assertEqual(self.post({"runs": runs})[0], 200)
+        want = ex._probes_payload(T, time.time())
+        with open(T.probes_file, "ab") as f:
+            f.write(b'{"not": "a run"}\n{"account": "partial')
+        with T.probes_lock:
+            T.probes = ex._probes_fresh()
+        ex._probes_load(T)
+        got = ex._probes_payload(T, time.time())
+        self.assertEqual(got["standing"], want["standing"])
+        self.assertEqual(got["unreadable_lines"], 1, "the bad line; the partial last line is an append that failed")
+        self.assertEqual(self.post({"runs": [self.run_()]})[0], 200)
+        self.assertEqual(len(self.lines()), len(runs) + 2, "the partial line was cut before the next append")
+
+    def test_metrics(self):
+        self.assertEqual(self.post({"runs": [self.run_(), self.run_(verdict="poor", item="item-model",
+                                                                    **PROBE_ITEMS["item-model"])]})[0], 200)
+        text = ex.render([T])
+        tl = f'tenant="{T.id}"'
+
+        def value(fam, **labels):
+            for ln in text.splitlines():
+                if ln.startswith(fam + "{") and tl in ln and all(f'{k}="{v}"' in ln for k, v in labels.items()):
+                    return float(ln.rsplit(" ", 1)[1])
+            return None
+
+        a = {"account": ACCT_A, "lane": "opus"}
+        self.assertEqual(value("claude_probe_runs_total", item="item-effort", verdict="good", effort="xhigh",
+                               model="claude-opus-4-1", **a), 1)
+        self.assertEqual(value("claude_probe_runs_total", item="item-model", verdict="poor", **a), 1)
+        self.assertEqual(value("claude_probe_standing", state="unknown", **a), 1, "two runs: under a battery")
+        self.assertEqual(value("claude_probe_standing", state="low", **a), 0)
+        self.assertIsNotNone(value("claude_probe_cusum", hypothesis="model", **a))
+        self.assertEqual(value("claude_probe_recovery", hypothesis="model", **a), 0)
+        self.assertEqual(value("claude_probe_low", hypothesis="effort", **a), 0)
+        self.assertEqual(value("claude_probe_cusum_threshold"), pdet.H)
+        self.assertEqual(value("claude_probe_window_runs", **a), 2)
+        self.assertEqual(value("claude_probe_window_good", **a), 1)
+        self.assertEqual(value("claude_probe_tokens_total", kind="cache_read", **a), 2000)
+        self.assertEqual(value("claude_probe_signature_chars", quantile="0.5", **a), 4000)
+        self.assertEqual(value("claude_probe_run_seconds_bucket", lane="opus", le="60"), 2)
+        self.assertEqual(value("claude_probe_run_seconds_bucket", lane="opus", le="15"), 0)
+        self.assertEqual(value("claude_probe_item_p", item="item-model", lane="opus"), 0.95)
+        self.assertEqual(value("claude_probe_item_q", item="item-model", lane="opus", hypothesis="model"), 0.3)
+        self.assertEqual(value("claude_probe_model_standing", lane="opus", state="unknown"), 1)
+        self.assertEqual(value("claude_probe_unreadable_lines"), 0)
+        self.assertIsNotNone(value("claude_probe_last_run_timestamp_seconds", **a))
+        for fam, kind in (("claude_probe_runs_total", "counter"), ("claude_probe_standing", "gauge"),
+                          ("claude_probe_run_seconds", "histogram"), ("claude_probe_tokens_total", "counter")):
+            self.assertIn(f"# TYPE {fam} {kind}", text)
 
 
 if __name__ == "__main__":

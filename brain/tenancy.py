@@ -41,6 +41,7 @@ FILES = {
     "ledger": "ledger.jsonl",
     "sizing": "sizing.json",
     "harness": "harness.json",
+    "probes": "probes.jsonl",
 }
 
 

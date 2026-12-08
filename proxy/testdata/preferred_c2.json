@@ -2395,6 +2395,13 @@
     }
    }
   },
+  "probes": {
+   "lanes": {},
+   "max_age_s": 86400,
+   "standing": [],
+   "threshold": 7.0,
+   "unreadable_lines": 0
+  },
   "providers": {
    "kimi": {
     "account": "kimi",
