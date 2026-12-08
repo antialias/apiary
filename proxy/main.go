@@ -507,6 +507,10 @@ type reqInfo struct {
 	// check is the dial check that admitted this hop's account (§5.2: every
 	// dial logs it).
 	check dialCheck
+
+	// pinned: the request pinned this hop's account (account_pin.go). Its
+	// refusal is recorded and returned as it came: no account swap.
+	pinned bool
 }
 
 func fp(auth string) string {
@@ -1696,6 +1700,12 @@ func (t *failoverTransport) dispatch(req *http.Request, info reqInfo) (*http.Res
 	kind, what := tn.recordRefusal(info.eff, ref, resp)
 	log.Printf("⚠️  %d on %s lane=%s %s=%s ratelimit[%s] %s",
 		resp.StatusCode, info.eff, info.lane, kind, what, ratelimitDetail(resp.Header), tn.logBody(ref.body))
+	if info.pinned {
+		// The request pinned this account: its refusal is the reply, and no
+		// other account is tried (account_pin.go).
+		log.Printf("⚠️  %d on %s is the pinned account's — returned as it came, no swap", resp.StatusCode, info.eff)
+		return resp, err
+	}
 
 	route := laneRouteID(info.lane)
 	ftok, facct, fc, ok := tn.failoverRoute(route, info.lane, model, info.eff)
@@ -2591,6 +2601,13 @@ func requestHandler(proxy http.Handler) http.Handler {
 		// header dropped, before any route clones the headers it forwards.
 		ctx = withService(ctx, serviceLabel(r.Header))
 		r.Header.Del(apiaryServiceHeader)
+		// The account pin (account_pin.go) likewise: read once, then dropped,
+		// so no route can forward it.
+		pin := readAccountPin(r.Header)
+		r.Header.Del(accountPinHeader)
+		if pin.set {
+			ctx = withAccountPin(ctx, pin)
+		}
 		r = r.WithContext(ctx)
 		wireOpenAI := wireFromContext(ctx) == "openai"
 		// #126: which front door served this. "" for base-URL, so every log line
@@ -2606,6 +2623,7 @@ func requestHandler(proxy http.Handler) http.Handler {
 		failedNotTenant := ""         // with failed: the account the route named that is not the tenant's
 		unroutable, unModel := "", "" // quarantined registry id -> typed 503, never the Anthropic path
 		unRetry := 0                  // >0 => the refusal is transient; tell the client how long to wait
+		pinRefused := ""              // a pin that cannot be honoured: why (typed 503, nothing dialled)
 		var laneRefusal *laneDecision // bare lane whose every account's check is `no` -> 429, dial nobody
 		var injection *injectReservation
 		var ident tapRespIdent
@@ -2684,6 +2702,13 @@ func requestHandler(proxy http.Handler) http.Handler {
 				unroutable, unModel = "class "+ce.Class+" serves "+ce.Modality+" requests"+imageClassDoor, model
 				eff = ce.renderedID()
 				tag = " CLASS[" + ce.Class + "] UNROUTABLE (" + ce.Modality + " class)"
+			} else if ok && pin.set {
+				// An account pin applies to model routes only (account_pin.go):
+				// a class route refuses it before anything binds, dials, scores
+				// health or walks. The turn names no account.
+				metricLane = "class:" + ce.Class
+				pinRefused = pinOnClassRoute
+				tag = pinRefusedTag(pin, "CLASS["+ce.Class+"]", pinRefused)
 			} else if ok {
 				// A class row (#27): the brain binds this SESSION to a member
 				// (#26, sticky); the proxy actuates whatever kind came back.
@@ -2780,11 +2805,27 @@ func requestHandler(proxy http.Handler) http.Handler {
 				if r.Method == http.MethodPost && len(body) > 0 && model == "" {
 					atomic.AddInt64(&laneParseFailures, 1)
 				}
-				d := tn.decideRoute(laneRouteID(lane), lane, routed, strings.HasSuffix(r.URL.Path, "/count_tokens"))
+				countTokens := strings.HasSuffix(r.URL.Path, "/count_tokens")
+				var d laneDecision
+				if pin.set {
+					// The pin replaces the brain's pick: the incumbent is not read.
+					var why string
+					if d, why = tn.pinnedDial(laneRouteID(lane), routed, pin, countTokens); why != "" {
+						pinRefused = why
+					}
+				} else {
+					d = tn.decideRoute(laneRouteID(lane), lane, routed, countTokens)
+				}
 				tok, effective, reason, state := d.tok, d.acct, d.reason, d.state
 				eff = effective
-				tn.noteState(lane, state)
-				if d.none {
+				if pinRefused == "" {
+					tn.noteState(lane, state)
+				}
+				if pinRefused != "" {
+					// Answered below with the pin's typed 503; nothing is dialled,
+					// so no account served it and the turn names none.
+					tag = pinRefusedTag(pin, "lane="+lane, pinRefused)
+				} else if d.none {
 					// §2.2 row 11: the lane's route admits no account. Refused
 					// here, in the client's usage-limit terms, before any dial.
 					laneRefusal = &d
@@ -2796,7 +2837,11 @@ func requestHandler(proxy http.Handler) http.Handler {
 					failed, failedKind, failedNotTenant = true, d.unactuated, d.notTenant
 					tag = " FAILED [" + effective + "] lane=" + lane + " (" + reason + ")"
 				} else {
-					tn.noteEffective(lane, effective, reason)
+					if !pin.set {
+						// A pinned hop is no move of the lane: the lane stays on
+						// its incumbent for everyone else.
+						tn.noteEffective(lane, effective, reason)
+					}
 					// Anthropic lane (wire==nil): optionally force the 1h prompt-cache TTL.
 					// Rewrite `body` so BOTH the first send (r.Body) and the 429 replay
 					// (reqInfo.body) carry it; the matching beta goes on in Rewrite.
@@ -2816,8 +2861,12 @@ func requestHandler(proxy http.Handler) http.Handler {
 						body:   body,
 						check:  d.check,
 						asked:  model,
+						pinned: pin.set,
 					})
 					tag = " " + state.String() + "->" + fp("Bearer "+tok) + " [" + effective + "] lane=" + lane + " check=" + d.check.String()
+					if pin.set {
+						tag += " pinned=1"
+					}
 				}
 			}
 			// #60 transcript tap. Placed AFTER the routing chain and BEFORE the
@@ -2838,7 +2887,9 @@ func requestHandler(proxy http.Handler) http.Handler {
 		}
 		decision.correlate(ident)
 		decision.headers(rec.Header())
-		if failed && failedNotTenant != "" {
+		if pinRefused != "" {
+			writeAccountPinUnavailable(rec, tn, pin, pinRefused)
+		} else if failed && failedNotTenant != "" {
 			writeNotTenantAccount(rec, tn, failedNotTenant)
 		} else if failed && failedKind != "" {
 			writeNoActuator(rec, tn, eff, failedKind)

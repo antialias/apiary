@@ -369,6 +369,12 @@ type tapTurnEvent struct {
 	// turn without them is byte-identical to before they existed.
 	Entrypoint string `json:"entrypoint,omitempty"`
 	Service    string `json:"service,omitempty"`
+	// AccountPinned: the request pinned its account (X-Switch-Account,
+	// account_pin.go). Served, Account is the one it named, not the route's
+	// pick; refused, the state is REFUSED and Account is empty, since no
+	// account served it. A metadata fact, carried on every tap. omitempty, so
+	// an unpinned turn is byte-identical to before.
+	AccountPinned bool `json:"account_pinned,omitempty"`
 
 	Stream         bool `json:"stream"`
 	BodyBytes      int  `json:"body_bytes"`
@@ -614,6 +620,7 @@ func (tn *tenant) tapTurn(ctx context.Context, r *http.Request, body []byte, mod
 		Name:            label.Name,
 		Entrypoint:      entrypointFrom(ctx),
 		Service:         serviceFrom(ctx),
+		AccountPinned:   accountPinFrom(ctx).set,
 		State:           "REFUSED", // no reqInfo reached ctx => short-circuited to 503
 		Stream:          s.stream,
 		BodyBytes:       len(body),

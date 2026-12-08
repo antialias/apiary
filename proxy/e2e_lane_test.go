@@ -52,6 +52,9 @@ type e2eEnv struct {
 	// 429: Anthropic's money refusals are a 400 and a 402 (A-D6).
 	denyStatus atomic.Int64
 	deny500    atomic.Value // string: bearer the fake Anthropic upstream 500s ("*" = all) — #123's head-failure knob
+	// tokDeny, when set, is an account whose /token the fake brain refuses
+	// (502): the account has no credential to give.
+	tokDeny atomic.Value // string
 	// deny429Enc compresses the 429 body per the arriving Accept-Encoding, the
 	// way live Anthropic encodes error bodies for a client that offers it (the
 	// brotli lesson: those bodies came back brotli'd and the 429 classifier
@@ -303,6 +306,7 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 	env.deny429.Store("")
 	env.body429.Store("")
 	env.deny500.Store("")
+	env.tokDeny.Store("")
 	env.deny429Enc.Store(false)
 	env.bindTo.Store("")
 	env.codexPool.Store("")
@@ -646,6 +650,10 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 		case strings.HasPrefix(r.URL.Path, tpath("/token")):
 			env.tokenCalls.Add(1)
 			a := r.URL.Query().Get("account")
+			if d, _ := env.tokDeny.Load().(string); d != "" && d == a {
+				http.Error(w, "no credential for "+a, http.StatusBadGateway)
+				return
+			}
 			if rf := r.URL.Query().Get("refused_fp"); rf != "" {
 				env.refusedCalls.Add(1)
 				env.lastRefusedFP.Store(rf)
