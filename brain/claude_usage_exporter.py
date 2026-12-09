@@ -12698,9 +12698,11 @@ def _probes_fresh():
       items      (item, lane) -> the latest {p, q_effort, q_model} posted with it
       hours      (hour, account, lane) -> {"runs", "good", "poor", "output_tokens"}, hour the
                  start (epoch seconds) of the UTC hour the run's own `at` falls in
+      item_hours (lane, item, hour) -> {"runs", "good", "poor"}, every account's runs pooled
       unreadable lines of probes.jsonl that could not be read back"""
     return {"targets": {}, "pooled": {}, "runs": {}, "tokens": {}, "seconds": {},
-            "signature": {}, "items": {}, "hours": {}, "unreadable": 0}
+            "signature": {}, "items": {}, "hours": {}, "item_hours": {},
+            "unreadable": 0}
 
 
 def _probe_number(v, lo=0, hi=_PROBE_NUMBER_MAX):
@@ -12790,6 +12792,10 @@ def _probe_apply(t, line):
     if line["verdict"] in ("good", "poor"):
         hb[line["verdict"]] += 1
     hb["output_tokens"] += (line.get("tokens") or {}).get("output", 0)
+    ib = pr["item_hours"].setdefault((lane, line["item"], hk[0]), {"runs": 0, "good": 0, "poor": 0})
+    ib["runs"] += 1
+    if line["verdict"] in ("good", "poor"):
+        ib[line["verdict"]] += 1
 
 
 def probes_post(t, runs, now):
@@ -12900,16 +12906,29 @@ def probes_results_payload(t, days, now):
     time zone. `runs` counts every run posted, any verdict; `judged` the good
     and poor ones; `output_tokens` the runs' tokens.output (0 for a run that
     sent none). The window's edge is an hour: the hour that now minus `days`
-    falls in is counted whole. Sorted by at, then account, then lane."""
+    falls in is counted whole. Sorted by at, then account, then lane.
+
+    `items` is the same window per item, every account pooled: one entry per
+    (lane, item) with a run in it, sorted by lane then item, its hours
+    [at, runs, judged, good] ascending by at. Tuples, not objects: an entry per
+    item a lane runs makes the list long. An item id is opaque here."""
     since = int(now - days * 86400) // PROBE_HOUR_S * PROBE_HOUR_S
     with t.probes_lock:
         rows = [(k, dict(v)) for k, v in t.probes["hours"].items() if k[0] >= since]
+        item_rows = [(k, dict(v)) for k, v in t.probes["item_hours"].items() if k[2] >= since]
     rows.sort(key=lambda kv: kv[0])
+    item_rows.sort(key=lambda kv: kv[0])
+    items = []
+    for (lane, item, at), v in item_rows:
+        if not items or (items[-1]["lane"], items[-1]["item"]) != (lane, item):
+            items.append({"lane": lane, "item": item, "hours": []})
+        items[-1]["hours"].append([at, v["runs"], v["good"] + v["poor"], v["good"]])
     return {"days": days, "hour_s": PROBE_HOUR_S,
             "hours": [{"at": at, "account": acct, "lane": lane, "runs": v["runs"],
                        "judged": v["good"] + v["poor"], "good": v["good"],
                        "output_tokens": v["output_tokens"]}
-                      for (at, acct, lane), v in rows]}
+                      for (at, acct, lane), v in rows],
+            "items": items}
 
 
 def _probe_metric_lines(t, line, now):

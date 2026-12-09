@@ -20227,7 +20227,8 @@ class TestProbesResults(HTTPBase):
         self.assertEqual(code, 200)
         self.assertEqual(out, {"days": 30, "hour_s": 3600, "hours": [
             {"at": self.hour, "account": ACCT_A, "lane": "opus", "runs": 2, "judged": 2, "good": 1,
-             "output_tokens": 600}]})
+             "output_tokens": 600}],
+            "items": [{"lane": "opus", "item": "item-effort", "hours": [[self.hour, 2, 2, 1]]}]})
 
     def test_runs_across_an_hour_boundary_are_two_rows(self):
         self.post([self.run_(at=self.hour - 1), self.run_(at=self.hour)])
@@ -20288,8 +20289,9 @@ class TestProbesResults(HTTPBase):
         self.post([self.run_()])
         other = new_tenant()
         self.addCleanup(ex._registry.delete, other.id)
-        self.assertEqual(self.rows(tenant=other), (200, {"days": 30, "hour_s": 3600, "hours": []}))
+        self.assertEqual(self.rows(tenant=other), (200, {"days": 30, "hour_s": 3600, "hours": [], "items": []}))
         self.assertEqual(len(self.rows()[1]["hours"]), 1)
+        self.assertEqual(len(self.rows()[1]["items"]), 1)
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/t/ten_nosuchtenantaaaaaaaaaaaaaa/probes/results")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=5)
@@ -20305,11 +20307,60 @@ class TestProbesResults(HTTPBase):
         with T.probes_lock:
             T.probes = ex._probes_fresh()
         self.assertEqual(self.rows()[1]["hours"], [])
+        self.assertEqual(self.rows()[1]["items"], [])
         ex._probes_load(T)
         self.assertEqual(self.rows()[1], want)
 
     def test_a_pure_read(self):
         self.assertIn("/probes/results", ex._PURE_READS)
+
+    # ---- items: the same window per (lane, item), every account pooled ----
+
+    def test_two_accounts_runs_of_one_item_in_one_hour_pool_into_one_tuple(self):
+        self.post([self.run_(), self.run_(account=ACCT_B, verdict="poor", at=self.hour + 1200),
+                   self.run_(account=ACCT_B, at=self.hour + 3599)])
+        out = self.rows()[1]
+        self.assertEqual(len(out["hours"]), 2, "the per-account rows stay apart")
+        self.assertEqual(out["items"], [{"lane": "opus", "item": "item-effort", "hours": [[self.hour, 3, 3, 2]]}])
+
+    def test_two_items_are_two_entries(self):
+        self.post([self.run_(), self.run_(item="item-model", verdict="poor", **PROBE_ITEMS["item-model"])])
+        out = self.rows()[1]
+        self.assertEqual(out["items"], [
+            {"lane": "opus", "item": "item-effort", "hours": [[self.hour, 1, 1, 1]]},
+            {"lane": "opus", "item": "item-model", "hours": [[self.hour, 1, 1, 0]]}])
+
+    def test_items_other_and_error_count_as_runs_only(self):
+        self.post([self.run_(), self.run_(verdict="other"), self.run_(verdict="error", p=None,
+                                                                       q_effort=None, q_model=None)])
+        (e,) = self.rows()[1]["items"]
+        self.assertEqual(e["hours"], [[self.hour, 3, 1, 1]])
+
+    def test_items_window_drops_old_hours_and_an_entry_with_none_left(self):
+        old = self.hour - 40 * 86400
+        self.post([self.run_(at=old), self.run_(at=self.hour),
+                   self.run_(item="item-model", at=old + 60, **PROBE_ITEMS["item-model"])])
+        self.assertEqual(self.rows()[1]["items"],
+                         [{"lane": "opus", "item": "item-effort", "hours": [[self.hour, 1, 1, 1]]}])
+        self.assertEqual([(e["item"], [h[0] for h in e["hours"]]) for e in self.rows("?days=90")[1]["items"]],
+                         [("item-effort", [old, self.hour]), ("item-model", [old])])
+        now = self.hour + 86400 + 1800  # the same edge as hours: the hour now minus days falls in is whole
+        self.assertEqual(len(ex.probes_results_payload(T, 1, now)["items"]), 1)
+        self.assertEqual(ex.probes_results_payload(T, 1, now + 3600)["items"], [])
+
+    def test_items_sorted_by_lane_then_item_hours_ascending(self):
+        self.post([self.run_(item="item-model", model="claude-sonnet-4-5", **PROBE_ITEMS["item-model"]),
+                   self.run_(item="item-model", at=self.hour + 100, **PROBE_ITEMS["item-model"]),
+                   self.run_(model="claude-sonnet-4-5", at=self.hour - 7200),
+                   self.run_(item="item-flat", **PROBE_ITEMS["item-flat"]),
+                   self.run_(item="item-model", at=self.hour - 3600, **PROBE_ITEMS["item-model"]),
+                   self.run_(model="claude-sonnet-4-5")])
+        items = self.rows()[1]["items"]
+        got = [(e["lane"], e["item"]) for e in items]
+        self.assertEqual(got, [("opus", "item-flat"), ("opus", "item-model"),
+                               ("sonnet", "item-effort"), ("sonnet", "item-model")])
+        self.assertEqual(items[1]["hours"], [[self.hour - 3600, 1, 1, 1], [self.hour, 1, 1, 1]])
+        self.assertEqual([h[0] for h in items[2]["hours"]], [self.hour - 7200, self.hour])
 
 
 if __name__ == "__main__":
