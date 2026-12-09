@@ -12678,6 +12678,9 @@ _PROBE_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")
 _PROBE_NUMBER_MAX = 1e12  # above any epoch second, run length or count a run carries
 _PROBE_TOKEN_KINDS = ("input", "cache_read", "cache_creation", "output")
 _PROBE_SECONDS_LE = (15, 30, 60, 120, 240, 420)
+PROBE_HOUR_S = 3600  # GET /probes/results' bucket: one UTC hour
+PROBES_RESULTS_DAYS_DEFAULT = 30
+PROBES_RESULTS_DAYS_MAX = 90
 # The run's keys: what a runner must send, and what it may.
 _PROBE_REQUIRED = ("account", "model", "effort", "item", "verdict", "at", "battery")
 _PROBE_OPTIONAL = ("p", "q_effort", "q_model", "signature_chars", "elapsed_s", "tokens",
@@ -12693,9 +12696,11 @@ def _probes_fresh():
       seconds    lane -> {"le": [count per _PROBE_SECONDS_LE bucket], "sum", "count"}
       signature  (account, lane) -> the recent runs' thinking-signature lengths
       items      (item, lane) -> the latest {p, q_effort, q_model} posted with it
+      hours      (hour, account, lane) -> {"runs", "good", "poor", "output_tokens"}, hour the
+                 start (epoch seconds) of the UTC hour the run's own `at` falls in
       unreadable lines of probes.jsonl that could not be read back"""
     return {"targets": {}, "pooled": {}, "runs": {}, "tokens": {}, "seconds": {},
-            "signature": {}, "items": {}, "unreadable": 0}
+            "signature": {}, "items": {}, "hours": {}, "unreadable": 0}
 
 
 def _probe_number(v, lo=0, hi=_PROBE_NUMBER_MAX):
@@ -12779,6 +12784,12 @@ def _probe_apply(t, line):
         pr["signature"].setdefault(key, deque(maxlen=1000)).append(line["signature_chars"])
     if line.get("p") is not None:
         pr["items"][(line["item"], lane)] = {k: line.get(k) for k in ("p", "q_effort", "q_model")}
+    hk = (int(line["at"]) // PROBE_HOUR_S * PROBE_HOUR_S, acct, lane)
+    hb = pr["hours"].setdefault(hk, {"runs": 0, "good": 0, "poor": 0, "output_tokens": 0})
+    hb["runs"] += 1
+    if line["verdict"] in ("good", "poor"):
+        hb[line["verdict"]] += 1
+    hb["output_tokens"] += (line.get("tokens") or {}).get("output", 0)
 
 
 def probes_post(t, runs, now):
@@ -12868,6 +12879,37 @@ def _probes_payload(t, now):
         unreadable = pr["unreadable"]
     return {"threshold": probe_detector.H, "max_age_s": probe_detector.MAX_AGE_S,
             "standing": standing, "lanes": lanes, "unreadable_lines": unreadable}
+
+
+def probes_results_days(query):
+    """GET /probes/results' `days`, from its parsed query: -> (days, None) or
+    (None, why). A whole number 1 to PROBES_RESULTS_DAYS_MAX; absent is the default."""
+    v = query.get("days")
+    if v is None:
+        return PROBES_RESULTS_DAYS_DEFAULT, None
+    if len(v) != 1 or not re.fullmatch(r"[0-9]{1,3}", v[0]) or not 1 <= int(v[0]) <= PROBES_RESULTS_DAYS_MAX:
+        return None, f"days must be a whole number from 1 to {PROBES_RESULTS_DAYS_MAX}"
+    return int(v[0]), None
+
+
+def probes_results_payload(t, days, now):
+    """GET /probes/results: the probe runs of the last `days` days, one row per
+    (hour, account, lane) that has runs, for a page to draw results over time.
+    Hours, not days: `at` is the start of the UTC hour the runs' own `at` fell
+    in, so a reader groups the hours into calendar days in its viewer's own
+    time zone. `runs` counts every run posted, any verdict; `judged` the good
+    and poor ones; `output_tokens` the runs' tokens.output (0 for a run that
+    sent none). The window's edge is an hour: the hour that now minus `days`
+    falls in is counted whole. Sorted by at, then account, then lane."""
+    since = int(now - days * 86400) // PROBE_HOUR_S * PROBE_HOUR_S
+    with t.probes_lock:
+        rows = [(k, dict(v)) for k, v in t.probes["hours"].items() if k[0] >= since]
+    rows.sort(key=lambda kv: kv[0])
+    return {"days": days, "hour_s": PROBE_HOUR_S,
+            "hours": [{"at": at, "account": acct, "lane": lane, "runs": v["runs"],
+                       "judged": v["good"] + v["poor"], "good": v["good"],
+                       "output_tokens": v["output_tokens"]}
+                      for (at, acct, lane), v in rows]}
 
 
 def _probe_metric_lines(t, line, now):
@@ -13316,7 +13358,7 @@ def _render_tenant(t):
 # The requests that cannot change /preferred; every other handled request marks
 # it dirty once answered (quota-model 64 §2). "" is a tenant's root, its /metrics.
 _PURE_READS = ("/preferred", "/metrics", "", "/events", "/sizing", "/rates", "/tenants",
-               "/tenants/events")
+               "/tenants/events", "/probes/results")
 _TENANT_PREFIX_RE = re.compile(r"^/t/([^/]+)(/.*)?$")
 
 
@@ -13400,6 +13442,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, sizing_payload(t))
         elif path == "/rates":
             self._json(200, rates_payload(t))
+        elif path == "/probes/results":
+            days, why = probes_results_days(parse_qs(parsed.query, keep_blank_values=True))
+            if why:
+                return self._json(400, {"error": why})
+            self._json(200, probes_results_payload(t, days, time.time()))
         elif path == "/api-key":
             self._api_key(parsed)
         elif path == "/pin":

@@ -20185,5 +20185,132 @@ class TestProbesEndpoint(HTTPBase):
             self.assertIn(f"# TYPE {fam} {kind}", text)
 
 
+
+class TestProbesResults(HTTPBase):
+    """GET /probes/results: the runs per (hour, account, lane), folded with the
+    rest of the probe state, read back at boot, scoped to the tenant."""
+
+    def setUp(self):
+        reset(acct(ACCT_A, 30), acct(ACCT_B, 45))
+        ex.compute_preferred(T)
+        self.addCleanup(reset_probes)
+        self.hour = int(time.time()) // 3600 * 3600 - 10 * 3600  # an hour well in the past
+
+    def run_(self, **kw):
+        r = dict(PROBE_ITEMS["item-effort"], account=ACCT_A, model="claude-opus-4-1", effort="xhigh",
+                 item="item-effort", verdict="good", at=self.hour + 60, battery=3,
+                 tokens={"input": 5, "output": 300})
+        r.update(kw)
+        return {k: v for k, v in r.items() if v is not None}
+
+    def post(self, runs):
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{tp('/probes')}", method="POST",
+                                   data=json.dumps({"runs": runs}).encode())
+        r.add_header("Content-Type", "application/json")
+        r.add_header("X-Switch-Key", KEY)
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+
+    def rows(self, query="", tenant=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{tp('/probes/results', tenant)}{query}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                b = e.read().decode()
+            return e.code, (json.loads(b) if b else None)
+
+    def test_two_runs_in_one_hour_are_one_row(self):
+        self.post([self.run_(), self.run_(at=self.hour + 3599, verdict="poor")])
+        code, out = self.rows()
+        self.assertEqual(code, 200)
+        self.assertEqual(out, {"days": 30, "hour_s": 3600, "hours": [
+            {"at": self.hour, "account": ACCT_A, "lane": "opus", "runs": 2, "judged": 2, "good": 1,
+             "output_tokens": 600}]})
+
+    def test_runs_across_an_hour_boundary_are_two_rows(self):
+        self.post([self.run_(at=self.hour - 1), self.run_(at=self.hour)])
+        out = self.rows()[1]
+        self.assertEqual([(h["at"], h["runs"]) for h in out["hours"]],
+                         [(self.hour - 3600, 1), (self.hour, 1)])
+
+    def test_a_run_without_tokens_spends_none(self):
+        self.post([self.run_(tokens=None), self.run_(tokens={"input": 9})])
+        (h,) = self.rows()[1]["hours"]
+        self.assertEqual((h["runs"], h["output_tokens"]), (2, 0))
+
+    def test_other_and_error_count_as_runs_only(self):
+        self.post([self.run_(), self.run_(verdict="other"), self.run_(verdict="error", p=None,
+                                                                       q_effort=None, q_model=None)])
+        (h,) = self.rows()[1]["hours"]
+        self.assertEqual((h["runs"], h["judged"], h["good"]), (3, 1, 1))
+
+    def test_bucketed_by_the_runs_own_at_not_its_arrival(self):
+        self.post([self.run_(at=self.hour - 5 * 86400 + 10)])
+        (h,) = self.rows()[1]["hours"]
+        self.assertEqual(h["at"], self.hour - 5 * 86400)
+
+    def test_days_bounds_and_old_runs_left_out(self):
+        now = time.time()
+        old = int(now) - 40 * 86400
+        self.post([self.run_(at=old), self.run_(at=int(now) - 2 * 86400), self.run_(at=self.hour)])
+        code, out = self.rows()
+        self.assertEqual((code, out["days"], len(out["hours"])), (200, 30, 2), "default 30: the 40-day-old run is out")
+        self.assertEqual([h["at"] for h in out["hours"]], sorted(h["at"] for h in out["hours"]))
+        self.assertEqual(len(self.rows("?days=1")[1]["hours"]), 1)
+        self.assertEqual(self.rows("?days=90")[1]["days"], 90)
+        self.assertEqual(len(self.rows("?days=90")[1]["hours"]), 3)
+        for bad in ("0", "91", "-1", "1.5", "x", "", "%201", "1e1", "1&days=2"):
+            with self.subTest(days=bad):
+                code, out = self.rows(f"?days={bad}")
+                self.assertEqual(code, 400)
+                self.assertIn("days must be a whole number from 1 to 90", out["error"])
+
+    def test_payload_window_edge_is_the_hour(self):
+        """The hour that now minus `days` falls in is counted whole."""
+        self.post([self.run_(at=self.hour + 10)])
+        now = self.hour + 86400 + 1800  # one day after the middle of the run's hour
+        self.assertEqual(len(ex.probes_results_payload(T, 1, now)["hours"]), 1)
+        self.assertEqual(ex.probes_results_payload(T, 1, now + 3600)["hours"], [])
+
+    def test_sorted_by_at_then_account_then_lane(self):
+        self.post([self.run_(account=ACCT_B, model="claude-sonnet-4-5"),
+                   self.run_(account=ACCT_B),
+                   self.run_(account=ACCT_A, model="claude-sonnet-4-5", at=self.hour + 100),
+                   self.run_(account=ACCT_A, at=self.hour - 3600)])
+        got = [(h["at"], h["account"], h["lane"]) for h in self.rows()[1]["hours"]]
+        self.assertEqual(got, [(self.hour - 3600, ACCT_A, "opus"), (self.hour, ACCT_A, "sonnet"),
+                               (self.hour, ACCT_B, "opus"), (self.hour, ACCT_B, "sonnet")])
+        self.assertEqual(got, sorted(got))
+
+    def test_scoped_to_the_tenant(self):
+        self.post([self.run_()])
+        other = new_tenant()
+        self.addCleanup(ex._registry.delete, other.id)
+        self.assertEqual(self.rows(tenant=other), (200, {"days": 30, "hour_s": 3600, "hours": []}))
+        self.assertEqual(len(self.rows()[1]["hours"]), 1)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/t/ten_nosuchtenantaaaaaaaaaaaaaa/probes/results")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=5)
+        cm.exception.close()
+        self.assertEqual(cm.exception.code, 404)
+
+    def test_a_restart_rebuilds_the_same_table(self):
+        self.post([self.run_(at=self.hour - 7200 + i * 900, verdict=v, account=a)
+                   for i, (v, a) in enumerate([("good", ACCT_A), ("poor", ACCT_B), ("other", ACCT_A),
+                                               ("good", ACCT_B), ("poor", ACCT_A)])])
+        want = self.rows()[1]
+        self.assertEqual(len(want["hours"]), 3)
+        with T.probes_lock:
+            T.probes = ex._probes_fresh()
+        self.assertEqual(self.rows()[1]["hours"], [])
+        ex._probes_load(T)
+        self.assertEqual(self.rows()[1], want)
+
+    def test_a_pure_read(self):
+        self.assertIn("/probes/results", ex._PURE_READS)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
