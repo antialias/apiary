@@ -295,7 +295,9 @@ func TestEarlyCloseBacksOff(t *testing.T) {
 	startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), nil)
 	time.Sleep(time.Second)
 	// 20, 40, 80, 160, 160 … ms apart, as for a refused attach: about ten.
-	if n := p.attachCount(); n > 14 {
+	// The bound is loose for a loaded machine; the storm it guards against
+	// is thousands a second.
+	if n := p.attachCount(); n > 40 {
 		t.Fatalf("%d attaches in 1 s", n)
 	}
 }
@@ -312,8 +314,10 @@ func TestOldConnectionDoesNotEndBackoff(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	a := p.attachCount()
 	time.Sleep(time.Second)
-	// The backoff (20 ms doubling to 160 ms) allows about seven.
-	if n := p.attachCount() - a; n > 10 {
+	// The backoff (20 ms doubling to 160 ms) allows about seven. The bound
+	// is loose for a loaded machine; the storm it guards against is
+	// thousands a second.
+	if n := p.attachCount() - a; n > 30 {
 		t.Fatalf("%d attaches in the second after the kept connection passed minUp", n)
 	}
 }

@@ -141,6 +141,48 @@ func fakeLlama(t *testing.T, modelPath string) (*httptest.Server, *recorder) {
 	return s, rec
 }
 
+// routerEntry is one model of a llama-server in router mode: its id and the
+// command line the router starts its server with (status.args).
+type routerEntry struct {
+	id   string
+	args []string
+}
+
+// fakeLlamaRouter is llama-server in router mode, in the shapes llama.cpp
+// b12110 gives: /props says role router and model_path "none"; /models lists
+// each preset with its status and args, the options in their long form.
+func fakeLlamaRouter(t *testing.T, entries []routerEntry) (*httptest.Server, *recorder) {
+	rec := &recorder{}
+	s := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := rec.note(r)
+		switch r.Method + " " + r.URL.Path {
+		case "GET /models":
+			var data []map[string]any
+			for i, e := range entries {
+				args := append([]string{`C:\llama.cpp\llama-server.exe`, "--host", "127.0.0.1", "--port", fmt.Sprint(51000 + i), "--alias", e.id}, e.args...)
+				data = append(data, map[string]any{"id": e.id, "aliases": []string{}, "tags": []string{}, "object": "model",
+					"owned_by": "llamacpp", "created": 1796938397, "source": "preset", "can_remove": false,
+					"architecture": map[string]any{"input_modalities": []string{"text"}, "output_modalities": []string{"text"}},
+					"status":       map[string]any{"value": "unloaded", "args": args}})
+			}
+			writeJSONReply(w, 200, map[string]any{"object": "list", "data": data})
+		case "GET /props":
+			writeJSONReply(w, 200, map[string]any{"role": "router", "max_instances": 1, "models_autoload": true,
+				"model_alias": "llama-server", "model_path": "none",
+				"default_generation_settings": map[string]any{"params": nil, "n_ctx": 0}, "build_info": "b12110-cd959bae9"})
+		case "POST /v1/messages":
+			if len(body) <= 2 {
+				writeJSONReply(w, 400, map[string]any{"error": map[string]any{"code": 400, "message": "model name is missing from the request", "type": "invalid_request_error"}})
+				return
+			}
+			io.WriteString(w, chatReply)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return s, rec
+}
+
 const ollamaBlob = "4c2d9cbd4f5e1fdb7a8b0f13a3e05c8aa1b74b38b8c0d3a1e2f4a6b8c0d2e4f6"
 
 func fakeOllama(t *testing.T) (*httptest.Server, *recorder) {

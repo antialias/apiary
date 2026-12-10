@@ -78,8 +78,18 @@ and sorted, each followed by `\n`, then `workflow <digest>\n` (`workflow -\n`
 for a text model). Its id is `machine/<label>-<first 12 hex>`, the label being
 the backend's name for it, lowercased. Components:
 
-- llama-server: the GGUF named by `/props` `model_path` (one model), hashed once
+- llama-server, one model: the GGUF named by `/props` `model_path`, hashed once
   and cached by size and mtime; more files (a projector) through `--model-file`.
+  Its context is `/props` `default_generation_settings.n_ctx`.
+- llama-server in router mode (`/props` `role: router`): read from `/models`,
+  each entry's `status.args`, the command line the router starts that model
+  with: its `--model` and any `--mmproj` are the components, its `--ctx-size`
+  the context (left undeclared when unset or 0: the model's own, after
+  llama.cpp's fitting, which the connector can't see). An entry whose args name
+  no file (a model from a Hugging Face repo, say) serves nothing until
+  `--model-file` names its files; so does a GGUF split across files, whose
+  first part alone the args name. The quant, here and for one model, is read
+  from the file's name.
 - Ollama: the `sha256-<hex>` blobs its modelfile's `FROM` and `ADAPTER` name
   (content-addressed, checked by Ollama as it pulls).
 - LM Studio: only the files named with `--model-file` (its API names none).

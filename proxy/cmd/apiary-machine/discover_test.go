@@ -58,6 +58,86 @@ func TestDiscoverLlamaServer(t *testing.T) {
 	}
 }
 
+func TestDiscoverLlamaRouter(t *testing.T) {
+	big := modelFile(t, "gemma-3-12b-it-Q4_K_M.gguf", "router weights 12b")
+	small := modelFile(t, "gemma-3-4b-it-Q8_0.gguf", "router weights 4b")
+	proj := modelFile(t, "mmproj-gemma-3-4b-it-F16.gguf", "router projector")
+	s, rec := fakeLlamaRouter(t, []routerEntry{
+		{"gemma-3-12b-it", []string{"--ctx-size", "65536", "--flash-attn", "on", "--jinja", "--model", big, "--parallel", "1"}},
+		{"gemma-3-4b-vision", []string{"--jinja", "--model", small, "--mmproj", proj}},
+		{"from-the-hub", []string{"--hf-repo", "example/model-GGUF:Q4_K_M", "--ctx-size", "8192"}},
+	})
+	bs := discoverOnly(t, onlyBackends(map[string]string{kindLlama: s.URL}))
+	golden(t, "discover_llama-router", bs, s.URL)
+	ms := bs[0].Models
+	if len(ms) != 3 || !bs[0].Chat {
+		t.Fatalf("models %d, chat %v", len(ms), bs[0].Chat)
+	}
+	if m := ms[0]; m.Context != 65536 || m.Quant != "Q4_K_M" || m.ID == "" ||
+		m.Digest != manifestDigest([]string{sha256Hex([]byte("router weights 12b"))}, "") {
+		t.Errorf("12b %+v", m)
+	}
+	// The projector is a component; no --ctx-size, so no context is declared.
+	if m := ms[1]; m.Context != 0 || m.Quant != "Q8_0" || len(m.Components) != 2 ||
+		m.Digest != manifestDigest([]string{sha256Hex([]byte("router weights 4b")), sha256Hex([]byte("router projector"))}, "") {
+		t.Errorf("4b %+v", m)
+	}
+	if m := ms[2]; m.ID != "" || !strings.Contains(m.Why, "names no model file") {
+		t.Errorf("a model with no file got %+v", m)
+	}
+	if n := rec.get("GET /props"); n != 1 {
+		t.Errorf("/props read %d times", n)
+	}
+}
+
+// A router with one model is still a router: its model_path "none" is never
+// taken for a file.
+func TestDiscoverLlamaRouterOfOne(t *testing.T) {
+	gguf := modelFile(t, "qwen3-8b-Q5_K_M.gguf", "router of one")
+	s, _ := fakeLlamaRouter(t, []routerEntry{{"qwen3-8b", []string{"--model", gguf, "--ctx-size", "32768"}}})
+	bs := discoverOnly(t, onlyBackends(map[string]string{kindLlama: s.URL}))
+	golden(t, "discover_llama-router-one", bs, s.URL)
+	m := bs[0].Models[0]
+	if m.ID == "" || m.Context != 32768 || m.Quant != "Q5_K_M" || m.Components[0].Name != "qwen3-8b-Q5_K_M.gguf" {
+		t.Errorf("model %+v", m)
+	}
+}
+
+// model_files still names what the router's args can't.
+func TestDiscoverLlamaRouterModelFiles(t *testing.T) {
+	part1 := modelFile(t, "big-Q4_K_M-00001-of-00002.gguf", "part one")
+	part2 := modelFile(t, "big-Q4_K_M-00002-of-00002.gguf", "part two")
+	s, _ := fakeLlamaRouter(t, []routerEntry{
+		{"big", []string{"--model", part1, "--ctx-size", "16384"}},
+		{"split", []string{"--model", part1}},
+	})
+	cfg := onlyBackends(map[string]string{kindLlama: s.URL})
+	cfg.ModelFiles = map[string][]string{"big": {part1, part2}}
+	bs := discoverOnly(t, cfg)
+	if m := bs[0].Models[0]; m.ID == "" || len(m.Components) != 2 || m.Context != 16384 {
+		t.Errorf("named %+v", m)
+	}
+	if m := bs[0].Models[1]; m.ID != "" || !strings.Contains(m.Why, "split across files") {
+		t.Errorf("a split model named by its first part got %+v", m)
+	}
+}
+
+func TestParseRouterArgs(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want routerArgs
+	}{
+		{[]string{"x", "--model", "a.gguf", "--ctx-size", "4096", "--mmproj", "p.gguf"}, routerArgs{"a.gguf", "p.gguf", 4096}},
+		{[]string{"x", "-m", "a.gguf", "-c", "0", "-mm", "p.gguf"}, routerArgs{"a.gguf", "p.gguf", 0}},
+		{[]string{"x", "--model=a.gguf", "--ctx-size=2048"}, routerArgs{"a.gguf", "", 2048}},
+		{[]string{"x", "--jinja", "--log-colors", "off", "--model"}, routerArgs{}},
+	} {
+		if got := parseRouterArgs(c.args); got != c.want {
+			t.Errorf("%q: %+v, want %+v", c.args, got, c.want)
+		}
+	}
+}
+
 func TestDiscoverOllama(t *testing.T) {
 	s, _ := fakeOllama(t)
 	bs := discoverOnly(t, onlyBackends(map[string]string{kindOllama: s.URL}))

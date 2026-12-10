@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -355,20 +356,43 @@ func isHex64(s string) bool { return hex64.MatchString(s) }
 
 // ---- llama-server ----
 
+// llamaModels is llama-server's GET /models. In router mode each entry's
+// status.args is the command line the router starts that model's own server
+// with (llama.cpp tools/server/server-models.cpp; common_preset::to_args, which
+// writes each option by its long form and its value as the next argument).
+type llamaModels struct {
+	Data []struct {
+		ID     string `json:"id"`
+		Status *struct {
+			Args []string `json:"args"`
+		} `json:"status"`
+	} `json:"data"`
+	Models []struct {
+		Name  string `json:"name"`
+		Model string `json:"model"`
+	} `json:"models"`
+}
+
 func (d *Discoverer) llama(ctx context.Context, b *Backend) error {
-	var list struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-		Models []struct {
-			Name  string `json:"name"`
-			Model string `json:"model"`
-		} `json:"models"`
-	}
+	var list llamaModels
 	if _, err := d.getJSON(ctx, b.URL+"/models", &list); err != nil {
 		return err
 	}
 	b.Up, b.Chat = true, true
+	var props struct {
+		Role      string `json:"role"`
+		ModelPath string `json:"model_path"`
+		Settings  struct {
+			NCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+	}
+	if _, err := d.getJSON(ctx, b.URL+"/props", &props); err != nil {
+		props.Role, props.ModelPath = "", ""
+	}
+	if props.Role == "router" {
+		d.llamaRouter(b, list)
+		return nil
+	}
 	var names []string
 	for _, m := range list.Data {
 		names = append(names, m.ID)
@@ -382,16 +406,9 @@ func (d *Discoverer) llama(ctx context.Context, b *Backend) error {
 			names = append(names, n)
 		}
 	}
-	var props struct {
-		ModelPath string `json:"model_path"`
-		Settings  struct {
-			NCtx int `json:"n_ctx"`
-		} `json:"default_generation_settings"`
-	}
-	if len(names) == 1 {
-		if _, err := d.getJSON(ctx, b.URL+"/props", &props); err != nil {
-			props.ModelPath = ""
-		}
+	// One model's server names its file; a router (above) says "none".
+	if len(names) != 1 || props.ModelPath == "none" {
+		props.ModelPath = ""
 	}
 	for _, n := range names {
 		m := &Model{Name: n, Kind: "chat"}
@@ -420,6 +437,93 @@ func (d *Discoverer) llama(ctx context.Context, b *Backend) error {
 		b.Models = append(b.Models, m)
 	}
 	return nil
+}
+
+// routerArgs is what a router's model entry says of its files and context.
+type routerArgs struct {
+	model, mmproj string
+	ctx           int
+}
+
+// parseRouterArgs reads --model/-m, --mmproj/-mm and --ctx-size/-c from a
+// router model's command line, as "--flag value" or "--flag=value".
+func parseRouterArgs(args []string) routerArgs {
+	var out routerArgs
+	for i := 0; i < len(args); i++ {
+		flag, val, hasVal := strings.Cut(args[i], "=")
+		if !hasVal {
+			if i+1 >= len(args) {
+				break
+			}
+			val = args[i+1]
+		}
+		taken := true
+		switch flag {
+		case "-m", "--model":
+			out.model = val
+		case "-mm", "--mmproj":
+			out.mmproj = val
+		case "-c", "--ctx-size":
+			if n, err := strconv.Atoi(val); err == nil {
+				out.ctx = n
+			}
+		default:
+			taken = false
+		}
+		if taken && !hasVal {
+			i++
+		}
+	}
+	return out
+}
+
+// splitGGUF matches a shard of a GGUF split across files: only the first is
+// named on the command line, so its hash alone is not the model.
+var splitGGUF = regexp.MustCompile(`(?i)-\d{5}-of-\d{5}\.gguf$`)
+
+// llamaRouter declares a router's models, each as a one-model llama-server's
+// would be: its files from its status.args (the model and any projector,
+// unless config's model_files names them), its context from --ctx-size when
+// set (unset or 0, the served context is the model's own, after llama.cpp's
+// fit, which the connector can't read, and none is declared), its quant from
+// the file's name.
+func (d *Discoverer) llamaRouter(b *Backend, list llamaModels) {
+	for _, e := range list.Data {
+		m := &Model{Name: e.ID, Kind: "chat"}
+		var ra routerArgs
+		if e.Status != nil {
+			ra = parseRouterArgs(e.Status.Args)
+		}
+		comps, named, err := d.filesFor(e.ID)
+		switch {
+		case err != nil:
+			m.Why = "no digest (" + err.Error() + ")"
+		case named:
+			m.Components = comps
+		case ra.model == "":
+			m.Why = "no digest (the router's /models names no model file for it; name it with 'apiary-machine config --model-file')"
+		case splitGGUF.MatchString(ra.model):
+			m.Why = "no digest (its model is split across files and the router names the first only; name them all with 'apiary-machine config --model-file')"
+		default:
+			paths := []string{ra.model}
+			if ra.mmproj != "" {
+				paths = append(paths, ra.mmproj)
+			}
+			if comps, err := d.hashFiles(paths); err != nil {
+				m.Why = "no digest (" + err.Error() + ")"
+			} else {
+				m.Components = comps
+			}
+		}
+		m.Quant = quantOf(ra.model)
+		if m.Quant == "" {
+			m.Quant = quantOf(e.ID)
+		}
+		if ra.ctx > 0 {
+			m.Context = ra.ctx
+		}
+		b.Models = append(b.Models, m)
+	}
 }
 
 // ---- Ollama ----

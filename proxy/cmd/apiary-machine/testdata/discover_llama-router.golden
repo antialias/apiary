@@ -1,0 +1,16 @@
+llama-server 127.0.0.1:PORT
+  gemma-3-12b-it-59d8404210de
+    model      gemma-3-12b-it
+    manifest   sha256:59d8404210dec06d2d1e13f36838624da0f34bd9457d2631d860c98e8a326824
+    component  gemma-3-12b-it-Q4_K_M.gguf sha256:6cda4c58c2fcab8f99858fb449a0e7e055f1b5eca2d106858f4b9010cc9fb24b
+    quant      Q4_K_M
+    serves     chat (POST /v1/messages), context 65536
+  gemma-3-4b-vision-8d2c5eaf1176
+    model      gemma-3-4b-vision
+    manifest   sha256:8d2c5eaf11762b95951f0558e3b66db5d0d5621c674153afc6a9624cabb1f278
+    component  gemma-3-4b-it-Q8_0.gguf sha256:2d2de74aacb2f9f021a4aa51781823979c618e50a13b7cd2e84f93b998a4ff1a
+    component  mmproj-gemma-3-4b-it-F16.gguf sha256:3d1713326b4d9bdf765c7353055de0f2a95797783d9cf6baf5590c6ada275167
+    quant      Q8_0
+    serves     chat (POST /v1/messages), context not declared
+  from-the-hub  serves nothing: no digest (the router's /models names no model file for it; name it with 'apiary-machine config --model-file')
+2 models with an id; 1 serves nothing

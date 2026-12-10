@@ -1,0 +1,8 @@
+llama-server 127.0.0.1:PORT
+  qwen3-8b-1174aff788fe
+    model      qwen3-8b
+    manifest   sha256:1174aff788fe1cb41831ae51c7f659439a3b342cf702905966fe42e7f27aa2f7
+    component  qwen3-8b-Q5_K_M.gguf sha256:6c988206fae0cef559c073c05dc4b83d61d2af8bcc31fdf5ce0097359eecacbd
+    quant      Q5_K_M
+    serves     chat (POST /v1/messages), context 32768
+1 model with an id; 0 serve nothing
