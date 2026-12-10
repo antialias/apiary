@@ -1,0 +1,8 @@
+llama-server 127.0.0.1:PORT
+  qwen2.5-7b-instruct-q4_k_m-539d83479496
+    model      Qwen2.5-7B-Instruct-Q4_K_M.gguf
+    manifest   sha256:539d83479496b4b09a94641e19f305cf7c6e9ff094295de5668146b471fe934d
+    component  Qwen2.5-7B-Instruct-Q4_K_M.gguf sha256:86e176f2aefa8c2999a2b9eef512d6b379cbcb8f7bc23ca4c352743dbb491977
+    quant      Q4_K_M
+    serves     chat (POST /v1/messages), context 32768
+1 model with an id; 0 serve nothing

@@ -1,0 +1,9 @@
+ollama 127.0.0.1:PORT
+  llama3.1-8b-094e04385aa3
+    model      llama3.1:8b
+    manifest   sha256:094e04385aa3b26d9a844a1ce8a0e47e3b2dcba86c23eabb4402d75e4aa03241
+    component  sha256-4c2d9cbd4f5e sha256:4c2d9cbd4f5e1fdb7a8b0f13a3e05c8aa1b74b38b8c0d3a1e2f4a6b8c0d2e4f6
+    quant      Q4_K_M
+    serves     chat (POST /v1/messages), context 8192
+  gone:latest  serves nothing: no digest (POST /api/show answered HTTP 404)
+1 model with an id; 1 serves nothing

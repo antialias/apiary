@@ -1,0 +1,9 @@
+lmstudio 127.0.0.1:PORT
+  qwen2.5-7b-instruct-ff78659baab8
+    model      qwen2.5-7b-instruct
+    manifest   sha256:ff78659baab893f2a08e2bd3a6a0e8228f6a321056a388018f310cdc6c34ed30
+    component  qwen2.5-7b-instruct-q4_k_m.gguf sha256:ff1f12453ec9042db6b5c5318eb5c5321aeedc43e2eb4d4bda8e98ae7d4c05ec
+    quant      Q4_K_M
+    serves     chat (POST /v1/messages), context 4096
+  gemma-3-4b-it  serves nothing: no digest
+1 model with an id; 1 serves nothing

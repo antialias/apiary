@@ -1,0 +1,10 @@
+image-host 127.0.0.1:PORT
+  qwen-image-2.1-74ac8c3780e4
+    model      qwen-image-2.1
+    manifest   sha256:74ac8c3780e4ab43ba8c43639f6aafc939c96f5818a4c7077ccfa0dbe8633c5f
+    component  qwen3vl_8b_int8_convrot.safetensors sha256:67905ad3cc2dd52b1f5f6a6d2814de0396618b29b4238b9af5207aeb69936e6d
+    component  qwen_image_2.1_int8_convrot.safetensors sha256:f5bb23b1b2023793405c7407c144e7b5cf8f55576441518cf98b98a70a88be7f
+    component  qwen_image_2.1_vae_bf16.safetensors sha256:e089e84942af6414b066654f297dfbb11bf84b3e8b46d7252710076aff68d122
+    workflow   sha256:da7f739f627198465eeab537a6f7a435dc4a0c332f9e4a8462293eb3f4ab7ee0
+    serves     images: sides 256 to 2048 px in steps of 32, at most 4194304 px; up to 10 images in an edit; quality auto, low, medium, high
+1 model with an id; 0 serve nothing

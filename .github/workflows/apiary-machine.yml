@@ -1,0 +1,110 @@
+# apiary-machine: after ci passes on a push to main, release the machine connector once per
+# version. It reads proxy/cmd/apiary-machine/VERSION; if the release apiary-machine-v<VERSION>
+# does not exist yet, it builds the connector for windows/amd64, windows/arm64, darwin/arm64,
+# linux/amd64 and linux/arm64 with the Go that proxy/go.mod names, reproducibly (no cgo,
+# -trimpath, no VCS stamp), and creates that release at the commit built, with the five programs
+# and their SHA256SUMS. A version already released is left as it is: a change ships under a new
+# VERSION. One run at a time; a running one is never cancelled.
+# Published from a private trunk; an edit here is overwritten by the next publish.
+name: apiary-machine
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apiary-machine
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      released: ${{ steps.version.outputs.released }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          version=$(tr -d '[:space:]' < proxy/cmd/apiary-machine/VERSION)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "proxy/cmd/apiary-machine/VERSION is '$version', not MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          tag="apiary-machine-v$version"
+          if out=$(gh api "repos/$REPO/releases/tags/$tag" --jq .id 2>&1); then
+            released=true
+            echo "$tag is released already: nothing to do"
+          elif printf '%s' "$out" | grep -q 'HTTP 404'; then
+            released=false
+          else
+            printf '%s\n' "$out" >&2
+            exit 1
+          fi
+          printf 'version=%s\nreleased=%s\n' "$version" "$released" >> "$GITHUB_OUTPUT"
+      - if: steps.version.outputs.released == 'false'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: proxy/go.mod
+          cache: false
+      - if: steps.version.outputs.released == 'false'
+        working-directory: proxy
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CGO_ENABLED: "0"
+          GOTOOLCHAIN: local
+        run: |
+          mkdir -p ../dist
+          for target in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
+            os=${target%/*} arch=${target#*/} ext=
+            [ "$os" = windows ] && ext=.exe
+            GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false \
+              -ldflags "-s -w -X main.version=$VERSION" \
+              -o "../dist/apiary-machine-$VERSION-$os-$arch$ext" ./cmd/apiary-machine
+          done
+          cd ../dist
+          sha256sum apiary-machine-* > SHA256SUMS
+          go version > ../go-version.txt
+          cat SHA256SUMS ../go-version.txt
+      - if: steps.version.outputs.released == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apiary-machine
+          path: |
+            dist/
+            go-version.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.outputs.released == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apiary-machine
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="apiary-machine-v$VERSION"
+          (cd dist && sha256sum -c SHA256SUMS)
+          notes=$(printf 'apiary-machine %s, built from %s with %s.\n\nCGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=%s" ./cmd/apiary-machine, in proxy/, builds the same bytes.\n' \
+            "$VERSION" "$SHA" "$(cat go-version.txt)" "$VERSION")
+          gh release create "$tag" --repo "$REPO" --target "$SHA" \
+            --title "apiary-machine $VERSION" --notes "$notes" dist/*
