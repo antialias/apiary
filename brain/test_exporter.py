@@ -241,13 +241,19 @@ def reset_ledger():
 
 
 def reset_probes():
-    """No probe runs: an empty record and no probes.jsonl."""
+    """No probe runs: an empty record and no probes.jsonl. No probe schedule,
+    runner report or ask, and no schedule file or its history."""
     with T.probes_lock:
         T.probes = ex._probes_fresh()
-    try:
-        os.remove(T.probes_file)
-    except FileNotFoundError:
-        pass
+    with T.probes_schedule_lock:
+        T.probes_schedule = {"schedule": None, "saved": None}
+        T.probes_runner = None
+        T.probes_ask = None
+    for f in (T.probes_file, T.probes_schedule_file, T.probes_schedule_file + ".history.jsonl"):
+        try:
+            os.remove(f)
+        except FileNotFoundError:
+            pass
 
 
 def iso(t):
@@ -2496,8 +2502,13 @@ class TestEventStream(HTTPBase):
     def test_no_change_publishes_nothing(self):
         seq, _ = self.published()
         self.assertFalse(ex._events_publish(T), "same state, same document")
-        with mock.patch("time.time", return_value=time.time() + 60):
-            self.assertFalse(ex._events_publish(T), "only the clock moved")
+        later = time.time() + 60
+        # A render in a new hour adds a bucket to the burn's history (fleet.*.burn.history.hours),
+        # which is a change, so the minute is checked only when it stays inside the hour
+        # (test_the_burn_now_a_bare_horizon_and_the_valuations_are_clock_only allows the same).
+        if int(later // HOUR) == int((later - 60) // HOUR):
+            with mock.patch("time.time", return_value=later):
+                self.assertFalse(ex._events_publish(T), "only the clock moved")
         self.assertEqual(self.published()[0], seq)
         # End to end: a recompute that moves nothing reaches the stream as a keepalive.
         with mock.patch.object(ex, "EVENTS_KEEPALIVE_S", 0.5):
@@ -20361,6 +20372,279 @@ class TestProbesResults(HTTPBase):
                                ("sonnet", "item-effort"), ("sonnet", "item-model")])
         self.assertEqual(items[1]["hours"], [[self.hour - 3600, 1, 1, 1], [self.hour, 1, 1, 1]])
         self.assertEqual([h[0] for h in items[2]["hours"]], [self.hour - 7200, self.hour])
+
+
+class TestProbesSchedule(HTTPBase):
+    """The probe runner's schedule (GET/PUT /probes/schedule), its report
+    (POST /probes/runner) and a pass asked for now (POST /probes/ask)."""
+
+    SCHED = {"times": ["15:30", "03:30"], "zone": "Europe/Paris", "lanes": ["sonnet", "opus"]}
+    EMPTY = {"schedule": None, "revision": None, "saved": None, "runner": None, "ask": None}
+
+    def setUp(self):
+        reset_probes()
+        self.addCleanup(reset_probes)
+
+    def call(self, method, path, body=None, key=KEY, headers=None, raw=None, tenant=None):
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{tp(path, tenant)}", method=method, data=data)
+        r.add_header("Content-Type", "application/json")
+        if key:
+            r.add_header("X-Switch-Key", key)
+        for k, v in (headers or {}).items():
+            r.add_header(k, v)
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                b = e.read().decode()
+            return e.code, (json.loads(b) if b else None)
+
+    def put(self, body, if_match=None, **kw):
+        headers = kw.pop("headers", {})
+        if if_match is not None:
+            headers["If-Match"] = if_match
+        return self.call("PUT", "/probes/schedule", body, headers=headers, **kw)
+
+    def report(self, **kw):
+        body = {"lanes": ["opus", "sonnet"], "running": None, "last": None}
+        body.update(kw)
+        return self.call("POST", "/probes/runner", body)
+
+    def history(self):
+        try:
+            with open(T.probes_schedule_file + ".history.jsonl") as f:
+                return [json.loads(ln) for ln in f]
+        except FileNotFoundError:
+            return []
+
+    # ---- the schedule ----
+
+    def test_nothing_set(self):
+        self.assertEqual(self.call("GET", "/probes/schedule", key=None), (200, self.EMPTY))
+        self.assertFalse(os.path.exists(T.probes_schedule_file))
+
+    def test_a_pure_read(self):
+        self.assertIn("/probes/schedule", ex._PURE_READS)
+
+    def test_a_first_write_sends_no_if_match_and_is_kept_sorted(self):
+        before = int(time.time())
+        code, out = self.put(self.SCHED)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["schedule"], {"times": ["03:30", "15:30"], "zone": "Europe/Paris",
+                                           "lanes": ["opus", "sonnet"]})
+        self.assertRegex(out["revision"], r"^[0-9a-f]{16}$")
+        self.assertEqual(out["revision"], ex._doc_revision(out["schedule"]))
+        self.assertTrue(before <= out["saved"] <= time.time())
+        self.assertEqual((out["runner"], out["ask"]), (None, None))
+        self.assertEqual(self.call("GET", "/probes/schedule", key=None), (200, out))
+
+    def test_a_first_write_with_an_if_match_is_409(self):
+        code, out = self.put(self.SCHED, if_match="0123456789abcdef")
+        self.assertEqual(code, 409)
+        self.assertIn("no schedule is set", out["error"])
+        self.assertIsNone(out["revision"])
+        self.assertFalse(os.path.exists(T.probes_schedule_file))
+
+    def test_a_later_write_needs_the_revision_it_read(self):
+        rev = self.put(self.SCHED)[1]["revision"]
+        nxt = dict(self.SCHED, times=["04:00"])
+        code, out = self.put(nxt)
+        self.assertEqual((code, out["revision"]), (409, rev))
+        self.assertIn("send If-Match", out["error"])
+        code, out = self.put(nxt, if_match="0123456789abcdef")
+        self.assertEqual((code, out["revision"], out["schedule"]["times"]), (409, rev, ["03:30", "15:30"]))
+        self.assertIn("changed since you read it", out["error"])
+        code, out = self.put(nxt, if_match=f'"{rev}"')   # quoted, as an ETag is
+        self.assertEqual((code, out["schedule"]["times"]), (200, ["04:00"]))
+        self.assertNotEqual(out["revision"], rev)
+        self.assertEqual(self.put(self.SCHED, if_match=rev)[0], 409, "the old revision is stale now")
+
+    def test_a_host_with_no_zone_data_says_so(self):
+        # zoneinfo reads the host's zone data; an image that ships none knows no zone at all,
+        # and "must be the name of a time zone" would send the writer looking for a typo.
+        with mock.patch.object(ex, "_zone_known", return_value=False):
+            code, out = self.put(self.SCHED)
+        self.assertEqual(code, 400)
+        self.assertIn("no time zone data", out["error"])
+        self.assertEqual(self.call("GET", "/probes/schedule", key=None)[1], self.EMPTY, "nothing is written")
+
+    def test_no_times_is_a_schedule(self):
+        code, out = self.put(dict(self.SCHED, times=[]))
+        self.assertEqual((code, out["schedule"]["times"]), (200, []))
+
+    def test_refusals(self):
+        twelve = [f"{h:02d}:00" for h in range(12)]
+        for body, word in (
+                (None, "the body must be"), ([], "the body must be"), ({"times": [], "zone": "UTC"}, "the body must be"),
+                (dict(self.SCHED, reason="x"), "the body must be"),
+                (dict(self.SCHED, times="03:30"), "times must be a list"),
+                (dict(self.SCHED, times=twelve + ["13:00"]), "at most 12"),
+                (dict(self.SCHED, times=["24:00"]), "00:00 to 23:59"), (dict(self.SCHED, times=["3:30"]), "HH:MM"),
+                (dict(self.SCHED, times=["03:60"]), "HH:MM"), (dict(self.SCHED, times=["03:30\n"]), "HH:MM"),
+                (dict(self.SCHED, times=[330]), "HH:MM"),
+                (dict(self.SCHED, times=["03:30", "03:30"]), "twice"),
+                (dict(self.SCHED, zone="Mars/Olympus_Mons"), "zone must be"), (dict(self.SCHED, zone=""), "zone must be"),
+                (dict(self.SCHED, zone="../../etc/passwd"), "zone must be"), (dict(self.SCHED, zone=None), "zone must be"),
+                (dict(self.SCHED, zone="Europe"), "zone must be"), (dict(self.SCHED, zone="x" * 65), "zone must be"),
+                (dict(self.SCHED, lanes=[]), "lanes must be a list of 1 to 8"),
+                (dict(self.SCHED, lanes=[f"lane{i}" for i in range(9)]), "1 to 8"),
+                (dict(self.SCHED, lanes=["Opus"]), "lowercase"), (dict(self.SCHED, lanes=["-opus"]), "lowercase"),
+                (dict(self.SCHED, lanes=["a" * 33]), "at most 32"), (dict(self.SCHED, lanes="opus"), "lanes must be"),
+                (dict(self.SCHED, lanes=["opus", "opus"]), "twice")):
+            with self.subTest(body=body):
+                code, out = self.put(body)
+                self.assertEqual(code, 400, out)
+                self.assertIn(word, out["error"])
+        self.assertEqual(self.put(None, raw=b"{not json")[0], 400)
+        self.assertFalse(os.path.exists(T.probes_schedule_file))
+        self.assertEqual(self.history(), [])
+        ok = dict(self.SCHED, times=twelve, lanes=[f"lane-{i}" for i in range(8)], zone="UTC")
+        self.assertEqual(self.put(ok)[0], 200, "12 times and 8 lanes are the most, and allowed")
+
+    def test_key_guarded(self):
+        for method, path, body in (("PUT", "/probes/schedule", self.SCHED), ("POST", "/probes/ask", {}),
+                                   ("POST", "/probes/runner", {"lanes": ["opus"], "running": None, "last": None})):
+            for key in (None, "wrong"):
+                with self.subTest(path=path, key=key):
+                    self.assertEqual(self.call(method, path, body, key=key)[0], 401)
+        self.assertEqual(self.call("GET", "/probes/schedule", key=None)[1], self.EMPTY)
+
+    def test_kept_on_disk_and_read_back_at_boot(self):
+        out = self.put(self.SCHED)[1]
+        self.report()
+        self.assertEqual(self.call("POST", "/probes/ask", {})[0], 200)
+        with open(T.probes_schedule_file) as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk, {"schedule": out["schedule"], "saved": out["saved"]},
+                         "the runner's report and the ask are not kept")
+        with T.probes_schedule_lock:
+            T.probes_schedule = {"schedule": None, "saved": None}
+            T.probes_runner = T.probes_ask = None
+        ex._probes_schedule_load(T)
+        self.assertEqual(self.call("GET", "/probes/schedule")[1], dict(self.EMPTY, schedule=out["schedule"],
+                                                                     revision=out["revision"], saved=out["saved"]))
+
+    def test_a_file_the_brain_would_not_take_leaves_no_schedule(self):
+        for content in (b"{not json", json.dumps({"schedule": dict(self.SCHED, zone="Mars/Olympus_Mons"),
+                                                   "saved": 1}).encode(),
+                        json.dumps({"schedule": self.SCHED}).encode(), b"[]"):
+            with self.subTest(content=content):
+                with open(T.probes_schedule_file, "wb") as f:
+                    f.write(content)
+                ex._probes_schedule_load(T)
+                self.assertEqual(ex.probes_schedule_payload(T), self.EMPTY)
+
+    def test_a_history_line_per_write(self):
+        rev1 = self.put(self.SCHED, headers={"X-Actor": "someone@example.com"})[1]["revision"]
+        out = self.put(dict(self.SCHED, lanes=["fable"]), if_match=rev1)[1]
+        self.put(dict(self.SCHED, lanes=["x"]), if_match=rev1)   # stale: no line
+        lines = self.history()
+        self.assertEqual([(ln["rev"], ln["actor"], ln["reason"]) for ln in lines],
+                         [(rev1, "someone@example.com", "schedule saved"), (out["revision"], "unknown", "schedule saved")])
+        self.assertEqual(lines[1]["doc"], {"schedule": out["schedule"], "saved": out["saved"]})
+
+    def test_scoped_to_the_tenant(self):
+        self.put(self.SCHED)
+        other = new_tenant()
+        self.addCleanup(ex._registry.delete, other.id)
+        self.assertEqual(self.call("GET", "/probes/schedule", tenant=other), (200, self.EMPTY))
+        self.assertEqual(self.call("POST", "/probes/ask", {}, tenant=other)[0], 409)
+
+    # ---- the runner's report ----
+
+    def test_a_report_is_kept_and_answered_with_the_schedule(self):
+        self.put(self.SCHED)
+        last = {"pass": "2030-01-01T0330", "started": 1000, "finished": 2000.5, "runs": 243, "accounts": 3}
+        before = int(time.time())
+        code, out = self.report(running={"pass": "2030-01-01T1530", "started": 3000}, last=last)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["schedule"]["times"], ["03:30", "15:30"])
+        self.assertTrue(before <= out["runner"]["seen"] <= time.time())
+        self.assertEqual({k: v for k, v in out["runner"].items() if k != "seen"},
+                         {"lanes": ["opus", "sonnet"], "running": {"pass": "2030-01-01T1530", "started": 3000},
+                          "last": last})
+        self.assertEqual(self.call("GET", "/probes/schedule")[1]["runner"], out["runner"])
+        self.assertIsNone(self.report()[1]["runner"]["running"], "each report replaces the last")
+
+    def test_a_report_without_a_schedule_reads_none(self):
+        code, out = self.report()
+        self.assertEqual((code, out["schedule"], out["revision"]), (200, None, None))
+
+    def test_report_refusals(self):
+        now = time.time()
+        good_last = {"pass": "p", "started": 1, "finished": 2, "runs": 0, "accounts": 0}
+        for kw, word in (
+                ({"lanes": []}, "lanes must be"), ({"lanes": ["opus", "opus"]}, "twice"),
+                ({"lanes": ["Opus"]}, "lowercase"),
+                ({"running": {"pass": "p"}}, "running must be"),
+                ({"running": {"pass": "p", "started": 1, "x": 1}}, "running must be"),
+                ({"running": {"pass": "", "started": 1}}, "running must be"),
+                ({"running": {"pass": "a/b", "started": 1}}, "running must be"),
+                ({"running": {"pass": "p", "started": now + 3600}}, "not in the future"),
+                ({"running": {"pass": "p", "started": "1"}}, "running must be"),
+                ({"running": "p"}, "running must be"),
+                ({"last": dict(good_last, finished=0)}, "finished not before started"),
+                ({"last": dict(good_last, runs=-1)}, "last must be"),
+                ({"last": dict(good_last, runs=1.5)}, "last must be"),
+                ({"last": dict(good_last, accounts=True)}, "last must be"),
+                ({"last": {k: v for k, v in good_last.items() if k != "runs"}}, "last must be"),
+                ({"last": dict(good_last, finished=now + 3600)}, "last must be"),
+                ({"took": "1"}, "took must be"), ({"took": None}, "took must be"),
+                ({"extra": 1}, "unknown keys extra")):
+            with self.subTest(kw=kw):
+                code, out = self.report(**kw)
+                self.assertEqual(code, 400, out)
+                self.assertIn(word, out["error"])
+        for body, word in (({"lanes": ["opus"]}, "missing running, last"), ([], "the body must be")):
+            code, out = self.call("POST", "/probes/runner", body)
+            self.assertEqual(code, 400)
+            self.assertIn(word, out["error"])
+        self.assertIsNone(ex.probes_schedule_payload(T)["runner"], "a refused report changes nothing")
+
+    # ---- a pass asked for ----
+
+    def test_an_ask_needs_a_schedule(self):
+        code, out = self.call("POST", "/probes/ask", {})
+        self.assertEqual(code, 409)
+        self.assertIn("no schedule is set", out["error"])
+        self.assertIsNone(out["ask"])
+
+    def test_an_ask_body_is_empty(self):
+        self.put(self.SCHED)
+        for body in ({"now": True}, [], None):
+            with self.subTest(body=body):
+                code, out = self.call("POST", "/probes/ask", body)
+                self.assertEqual((code, out["error"]), (400, "the body must be {}"))
+        self.assertIsNone(ex.probes_schedule_payload(T)["ask"])
+
+    def test_the_ask_life_cycle(self):
+        self.put(self.SCHED)
+        before = int(time.time())
+        code, out = self.call("POST", "/probes/ask", {})
+        self.assertEqual(code, 200, out)
+        at = out["ask"]["at"]
+        self.assertTrue(before <= at <= time.time())
+        self.assertEqual(self.call("GET", "/probes/schedule")[1]["ask"], {"at": at})
+        # a second ask answers the open one
+        code, again = self.call("POST", "/probes/ask", {})
+        self.assertEqual((code, again["ask"]), (409, {"at": at}))
+        self.assertIn("already asked for", again["error"])
+        # a report that took another ask, or none, leaves it open
+        self.assertEqual(self.report()[1]["ask"], {"at": at})
+        self.assertEqual(self.report(took=at - 1)[1]["ask"], {"at": at})
+        # the runner takes it: the ask closes as the pass shows running
+        code, out = self.report(running={"pass": "2030-01-01T1042-asked", "started": at}, took=at)
+        self.assertEqual((code, out["ask"]), (200, None))
+        # no ask while a pass runs
+        code, out = self.call("POST", "/probes/ask", {})
+        self.assertEqual(code, 409)
+        self.assertIn("a pass is running (2030-01-01T1042-asked)", out["error"])
+        self.assertIsNone(out["ask"])
+        # a took sent again closes nothing, and the pass's end opens asking again
+        self.report(took=at)
+        self.assertEqual(self.call("POST", "/probes/ask", {})[0], 200, "the pass ended: asking is open again")
 
 
 if __name__ == "__main__":

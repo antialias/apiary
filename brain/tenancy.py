@@ -42,6 +42,7 @@ FILES = {
     "sizing": "sizing.json",
     "harness": "harness.json",
     "probes": "probes.jsonl",
+    "probes_schedule": "probes_schedule.json",
 }
 
 

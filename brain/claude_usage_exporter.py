@@ -70,6 +70,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import zoneinfo
 
 # Patch seam for tests: network goes through this name so tests can stub it
 # module-locally without mutating urllib globally (the tests' own HTTP client uses the real one).
@@ -348,6 +349,10 @@ def _tenant_fresh(tid, name, lan, tap, dir_):
     t.served = _served_fresh()
     t.probes_lock = threading.Lock()
     t.probes = _probes_fresh()
+    t.probes_schedule_lock = threading.Lock()
+    t.probes_schedule = {"schedule": None, "saved": None}
+    t.probes_runner = None
+    t.probes_ask = None
     # 69 §6.6's counters: {(provider, program): n} events read, {(provider,
     # why): n} polls with events unread; {selection: n} unpriced in the burn.
     t.events_counts = {"read": {}, "unread": {}}
@@ -385,6 +390,7 @@ def _tenant_boot(t):
     t.notices.start()
     _sizing_load(t)
     _probes_load(t)
+    _probes_schedule_load(t)
     log(f"{t.id}: consumers: {len(t.consumers)} configured ({t.consumers_file})")
 
 
@@ -12931,6 +12937,219 @@ def probes_results_payload(t, days, now):
             "items": items}
 
 
+# ---- the probe schedule: when the runner makes a pass, and a pass asked for now ----
+# The owner sets when the tenant's probe runner makes its passes (PUT
+# /probes/schedule): times of day, the zone they are read in, and the lanes a
+# pass runs. The runner reads it on each wake through POST /probes/runner, the
+# same call that reports what it is doing, and runs what is due by its own
+# rules. POST /probes/ask opens an ask for a pass now; it stays open until the
+# runner reports it took it. Only the schedule is kept on disk (<tenant
+# dir>/probes_schedule.json through the store, and a history line per write);
+# the runner's report and the ask are memory only, so a restart forgets them
+# until the runner's next wake. The brain checks the lanes' form only: which
+# lanes a runner can run is the runner's to say (its report's `lanes`).
+
+PROBES_SCHEDULE_TIMES_MAX = 12
+PROBES_SCHEDULE_LANES_MAX = 8
+_PROBE_LANE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_PROBE_TIME_RE = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
+_PROBE_PASS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+_PROBE_ZONE_MAX = 64
+_PROBE_SCHEDULE_KEYS = ("times", "zone", "lanes")
+_PROBE_RUNNER_KEYS = ("lanes", "running", "last")
+_PROBE_LAST_KEYS = ("pass", "started", "finished", "runs", "accounts")
+_PROBE_COUNT_MAX = 10 ** 9
+
+
+def _zone_known(name):
+    """Whether zoneinfo has the zone `name`."""
+    try:
+        zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        return False
+    return True
+
+
+def _probe_lanes_problem(lanes):
+    """Why `lanes` is not 1 to PROBES_SCHEDULE_LANES_MAX distinct lane ids, or None."""
+    if (not isinstance(lanes, list) or not 1 <= len(lanes) <= PROBES_SCHEDULE_LANES_MAX
+            or not all(isinstance(x, str) and _PROBE_LANE_RE.fullmatch(x) for x in lanes)):
+        return (f"lanes must be a list of 1 to {PROBES_SCHEDULE_LANES_MAX} lane ids, each lowercase "
+                "letters, digits and hyphens, starting with a letter or digit, at most 32 characters")
+    if len(set(lanes)) != len(lanes):
+        return "lanes must not name a lane twice"
+    return None
+
+
+def probe_schedule_check(body):
+    """A schedule as PUT /probes/schedule sends it -> (the schedule as kept,
+    None) or (None, why). Kept: times and lanes sorted."""
+    if not isinstance(body, dict) or set(body) != set(_PROBE_SCHEDULE_KEYS):
+        return None, 'the body must be {"times": [...], "zone": "...", "lanes": [...]} and nothing else'
+    times, zone, lanes = body["times"], body["zone"], body["lanes"]
+    if (not isinstance(times, list) or len(times) > PROBES_SCHEDULE_TIMES_MAX
+            or not all(isinstance(x, str) and _PROBE_TIME_RE.fullmatch(x) for x in times)):
+        return None, (f"times must be a list of at most {PROBES_SCHEDULE_TIMES_MAX} times of day, "
+                      "each HH:MM from 00:00 to 23:59")
+    if len(set(times)) != len(times):
+        return None, "times must not name a time twice"
+    if not isinstance(zone, str) or not 0 < len(zone) <= _PROBE_ZONE_MAX:
+        return None, "zone must be the name of a time zone, such as Europe/London"
+    if not _zone_known(zone):
+        if not _zone_known("UTC"):  # the host's zone data holds UTC whenever it holds anything
+            return None, ("the brain's host has no time zone data, so no zone can be checked: "
+                          "install its tzdata package")
+        return None, "zone must be the name of a time zone, such as Europe/London"
+    why = _probe_lanes_problem(lanes)
+    if why:
+        return None, why
+    return {"times": sorted(times), "zone": zone, "lanes": sorted(lanes)}, None
+
+
+def _probe_epoch_ok(v, now):
+    return _probe_number(v) and v <= now + 300
+
+
+def probe_runner_problem(body, now):
+    """Why a runner's report (POST /probes/runner) is refused, or None."""
+    if not isinstance(body, dict):
+        return 'the body must be {"lanes": [...], "running": null | {...}, "last": null | {...}}'
+    missing = [k for k in _PROBE_RUNNER_KEYS if k not in body]
+    if missing:
+        return f"missing {', '.join(missing)}"
+    extra = sorted(set(body) - set(_PROBE_RUNNER_KEYS) - {"took"})
+    if extra:
+        return f"unknown keys {', '.join(extra)}"
+    why = _probe_lanes_problem(body["lanes"])
+    if why:
+        return why
+    running = body["running"]
+    if running is not None and (not isinstance(running, dict) or set(running) != {"pass", "started"}
+                                or not isinstance(running["pass"], str)
+                                or not _PROBE_PASS_RE.fullmatch(running["pass"])
+                                or not _probe_epoch_ok(running["started"], now)):
+        return ('running must be null or {"pass": <id>, "started": <epoch seconds>}: the id letters, '
+                "digits and _.:- (at most 64), the time not in the future")
+    last = body["last"]
+    if last is not None and (not isinstance(last, dict) or set(last) != set(_PROBE_LAST_KEYS)
+                             or not isinstance(last["pass"], str) or not _PROBE_PASS_RE.fullmatch(last["pass"])
+                             or not _probe_epoch_ok(last["started"], now)
+                             or not _probe_epoch_ok(last["finished"], now)
+                             or last["finished"] < last["started"]
+                             or not all(isinstance(last[k], int) and not isinstance(last[k], bool)
+                                        and 0 <= last[k] <= _PROBE_COUNT_MAX for k in ("runs", "accounts"))):
+        return ('last must be null or {"pass": <id>, "started": <epoch seconds>, "finished": <epoch '
+                'seconds>, "runs": <count>, "accounts": <count>}: finished not before started, '
+                "neither in the future")
+    if "took" in body and not _probe_number(body["took"]):
+        return "took must be the epoch seconds of the ask the runner took"
+    return None
+
+
+def _probes_schedule_payload_locked(t):
+    """GET /probes/schedule's answer. Caller holds t.probes_schedule_lock."""
+    s = t.probes_schedule
+    return {"schedule": copy.deepcopy(s["schedule"]),
+            "revision": _doc_revision(s["schedule"]) if s["schedule"] is not None else None,
+            "saved": s["saved"],
+            "runner": copy.deepcopy(t.probes_runner),
+            "ask": dict(t.probes_ask) if t.probes_ask is not None else None}
+
+
+def probes_schedule_payload(t):
+    with t.probes_schedule_lock:
+        return _probes_schedule_payload_locked(t)
+
+
+def probes_schedule_put(t, body, if_match, actor, now):
+    """PUT /probes/schedule: check the body, then the revision, then write the
+    file and a history line. `if_match` is the revision the writer read, None
+    when it read none (no schedule yet). -> (200, payload) or (400 | 409 |
+    500, {error, ...}); a 409 carries the whole payload, so the current revision."""
+    sched, why = probe_schedule_check(body)
+    if why:
+        return 400, {"error": why}
+    with t.probes_schedule_lock:
+        cur = t.probes_schedule["schedule"]
+        live = _doc_revision(cur) if cur is not None else None
+        if if_match != live:
+            if live is None:
+                why = "no schedule is set, so a first write sends no If-Match"
+            elif if_match is None:
+                why = "a schedule is set: send If-Match with the revision you read"
+            else:
+                why = "the schedule changed since you read it: read it again"
+            return 409, dict(_probes_schedule_payload_locked(t), error=why)
+        stored = {"schedule": sched, "saved": int(now)}
+        try:
+            _store.write_json(t.probes_schedule_file, stored, indent=2, allow_nan=False)
+        except OSError as e:
+            return 500, {"error": f"cannot write the schedule: {e}"}
+        t.probes_schedule = stored
+        rev = _doc_revision(sched)
+        _append_history(t.probes_schedule_file, rev, actor, "schedule saved", stored)
+        log(f"{t.id}: probes: schedule rev {live} -> {rev} by {actor!r}: {', '.join(sched['times']) or 'no times'} "
+            f"{sched['zone']}, lanes {', '.join(sched['lanes'])}")
+        return 200, _probes_schedule_payload_locked(t)
+
+
+def probes_runner_post(t, body, now):
+    """POST /probes/runner: the runner's report, kept in memory. A `took` equal
+    to the open ask's `at` closes the ask. -> (200, payload) or (400, {error})."""
+    why = probe_runner_problem(body, now)
+    if why:
+        return 400, {"error": why}
+    with t.probes_schedule_lock:
+        t.probes_runner = {"seen": int(now), "lanes": list(body["lanes"]),
+                           "running": copy.deepcopy(body["running"]), "last": copy.deepcopy(body["last"])}
+        if "took" in body and t.probes_ask is not None and body["took"] == t.probes_ask["at"]:
+            t.probes_ask = None
+        return 200, _probes_schedule_payload_locked(t)
+
+
+def probes_ask_post(t, now):
+    """POST /probes/ask: open an ask for a pass now. -> (200, payload) or (409,
+    payload with error) when there is no schedule, an ask is already open, or
+    the runner reports a pass running."""
+    with t.probes_schedule_lock:
+        payload = _probes_schedule_payload_locked(t)
+        if payload["schedule"] is None:
+            why = "no schedule is set: a pass runs the schedule's lanes, so save a schedule first"
+        elif payload["ask"] is not None:
+            why = "a pass is already asked for and the runner has not taken it yet"
+        elif payload["runner"] is not None and payload["runner"]["running"] is not None:
+            why = f"a pass is running ({payload['runner']['running']['pass']}): ask again when it ends"
+        else:
+            t.probes_ask = {"at": int(now)}
+            return 200, _probes_schedule_payload_locked(t)
+        return 409, dict(payload, error=why)
+
+
+def _probes_schedule_load(t):
+    """Read the schedule back at boot. A file that does not read, or holds no
+    schedule this brain would take, is logged and leaves no schedule: the
+    runner then makes no scheduled pass until one is saved."""
+    path = t.probes_schedule_file
+    try:
+        raw = _store.read_json(path)
+    except Exception as e:  # noqa: BLE001 — a bad file, or one in the other store mode
+        log(f"WARN probes: cannot read the schedule {path}: {e}; no schedule until one is saved")
+        return
+    if raw is None:
+        return
+    sched, why = (probe_schedule_check(raw.get("schedule")) if isinstance(raw, dict)
+                  else (None, "not an object"))
+    if why is None and not (isinstance(raw.get("saved"), int) and _probe_number(raw["saved"])):
+        why = "saved is not epoch seconds"
+    if why:
+        log(f"WARN probes: the schedule {path} is not one this brain takes ({why}); no schedule until one is saved")
+        return
+    with t.probes_schedule_lock:
+        t.probes_schedule = {"schedule": sched, "saved": raw["saved"]}
+    log(f"{t.id}: probes: schedule {', '.join(sched['times']) or 'no times'} {sched['zone']}, "
+        f"lanes {', '.join(sched['lanes'])} ({path})")
+
+
 def _probe_metric_lines(t, line, now):
     """The tenant's claude_probe_* series (their HELP and TYPE are render()'s)."""
     lines = []
@@ -13377,7 +13596,7 @@ def _render_tenant(t):
 # The requests that cannot change /preferred; every other handled request marks
 # it dirty once answered (quota-model 64 §2). "" is a tenant's root, its /metrics.
 _PURE_READS = ("/preferred", "/metrics", "", "/events", "/sizing", "/rates", "/tenants",
-               "/tenants/events", "/probes/results")
+               "/tenants/events", "/probes/results", "/probes/schedule")
 _TENANT_PREFIX_RE = re.compile(r"^/t/([^/]+)(/.*)?$")
 
 
@@ -13466,6 +13685,8 @@ class Handler(BaseHTTPRequestHandler):
             if why:
                 return self._json(400, {"error": why})
             self._json(200, probes_results_payload(t, days, time.time()))
+        elif path == "/probes/schedule":
+            self._json(200, probes_schedule_payload(t))
         elif path == "/api-key":
             self._api_key(parsed)
         elif path == "/pin":
@@ -13523,6 +13744,10 @@ class Handler(BaseHTTPRequestHandler):
             self._reports_post()
         elif path == "/probes":
             self._probes_post()
+        elif path == "/probes/runner":
+            self._probes_runner_post()
+        elif path == "/probes/ask":
+            self._probes_ask_post()
         elif path == "/recheck":
             self._recheck(parsed)
         elif path == "/sizing/burn":
@@ -13547,6 +13772,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._tenants_put(mt.group(1))
         elif path in ("/classes", "/consumers", "/money"):
             return self._doc_put(path[1:])
+        elif path == "/probes/schedule":
+            return self._probes_schedule_put()
         self._drain_body()
         self.send_response(404)
         self.end_headers()
@@ -13797,6 +14024,41 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": f'body must be {{"runs": [1-{PROBES_POST_MAX} runs]}} '
                                              f"(JSON, <= {DOC_BODY_MAX} bytes)"})
         code, out = probes_post(t, body["runs"], time.time())
+        self._json(code, out)
+
+    def _probes_schedule_put(self):
+        """PUT /probes/schedule {"times", "zone", "lanes"}: the probe runner's
+        schedule (probes_schedule_put). Key-guarded like POST /probes. If-Match
+        is the revision read from GET /probes/schedule, quoted or not; while no
+        schedule is set the revision is null and the write sends no If-Match.
+        X-Actor names the writer in the history line, as on the documents."""
+        t = self.tenant
+        if not self._guard():
+            return
+        body = self._read_json_body()
+        if_match = (self.headers.get("If-Match") or "").strip().strip('"') or None
+        actor = (self.headers.get("X-Actor") or "").strip()[:200] or "unknown"
+        code, out = probes_schedule_put(t, body, if_match, actor, time.time())
+        self._json(code, out)
+
+    def _probes_runner_post(self):
+        """POST /probes/runner: the probe runner's report, answered with the
+        schedule and any ask (probes_runner_post). Key-guarded."""
+        t = self.tenant
+        if not self._guard():
+            return
+        code, out = probes_runner_post(t, self._read_json_body(), time.time())
+        self._json(code, out)
+
+    def _probes_ask_post(self):
+        """POST /probes/ask {}: ask the runner for a pass now (probes_ask_post).
+        Key-guarded."""
+        t = self.tenant
+        if not self._guard():
+            return
+        if self._read_json_body() != {}:
+            return self._json(400, {"error": "the body must be {}"})
+        code, out = probes_ask_post(t, time.time())
         self._json(code, out)
 
     def _recheck(self, parsed):
