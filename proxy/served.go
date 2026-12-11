@@ -62,6 +62,7 @@ import (
 const (
 	servedPassthrough = "passthrough" // an Anthropic account or a pass-through provider: servedTap
 	servedCodex       = "codex"       // the codex translator
+	servedGoogle      = "google"      // the google gemini chat translator
 	servedImage       = "image"       // the image door: no tokens reported
 	servedOtherWire   = "wire"        // a translating wire that reports no usage here
 )
@@ -367,6 +368,30 @@ func (c *servedCap) noteCodex(r *codexRespObj) {
 	}
 }
 
+// noteGemini takes a Gemini chat response's usageMetadata as Google reported
+// it: uncached input, implicit cache read, and billed output (candidates +
+// thoughts). Reuses c.codex so rawOutput() surfaces billed output on
+// assistant_message events too.
+func (c *servedCap) noteGemini(model string, u *geminiUsageMeta) {
+	if c == nil || u == nil {
+		return
+	}
+	totalIn := max(u.PromptTokenCount+u.ToolUsePromptTokenCount, 0)
+	cached := min(max(u.CachedContentTokenCount, 0), totalIn)
+	uncached := totalIn - cached
+	out := max(u.CandidatesTokenCount, 0) + max(u.ThoughtsTokenCount, 0)
+	t := servedTokens{input: &uncached, cacheRead: &cached, output: &out}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finished {
+		return
+	}
+	c.codex, c.final = &t, true
+	if model != "" {
+		c.model = model
+	}
+}
+
 // codexServedTokens splits a codex usage block into the served event's
 // disjoint kinds. Field names per OpenAI's prompt-caching guide
 // (developers.openai.com/api/docs/guides/prompt-caching): input_tokens is the
@@ -496,7 +521,7 @@ func (c *servedCap) eventLocked() servedEvent {
 		if c.final {
 			ev.tokens.output = u.OutputTokens
 		}
-	case servedCodex:
+	case servedCodex, servedGoogle:
 		if c.codex != nil {
 			ev.tokens = *c.codex
 		}
@@ -643,16 +668,19 @@ func noteServedCap(hop *http.Request, info reqInfo, resp *http.Response, anthrop
 			f.kind = servedImage
 		case wireFor(hop) != nil:
 			f.kind = servedOtherWire
-			if _, ok := wireFor(hop).(codexWire); ok {
+			switch wireFor(hop).(type) {
+			case codexWire:
 				f.kind = servedCodex
+			case googleWire:
+				f.kind = servedGoogle
 			}
 		}
 		switch {
 		case f.kind == servedImage:
 			// an image request names no speed
-		case f.kind == servedCodex:
-			// As the ledger names it (armLedger): this proxy asks codex for
-			// no speed mode, so every request is the standard speed.
+		case f.kind == servedCodex || f.kind == servedGoogle:
+			// As the ledger names it (armLedger): these translated lanes ask
+			// for no speed mode, so every request is the standard speed.
 			s := "standard"
 			f.speed = &s
 		case hop.URL.Host == anthropicHost:

@@ -1195,8 +1195,8 @@ func (tn *tenant) actuateClassMember(class string, m classMemberPref, bindState 
 	inPath := q.inPath
 	switch m.Kind {
 	case "anthropic":
-		nb := q.origBody
-		if b := rewriteModel(q.origBody, m.Model); b != nil {
+		nb := stripGeminiThinkingBlocks(q.origBody)
+		if b := rewriteModel(nb, m.Model); b != nil {
 			nb = b
 		}
 		// The member IS lane traffic on its own route: the lane's pick while
@@ -1802,7 +1802,7 @@ func (t *failoverTransport) rebuildForMember(req *http.Request, cc *classRoute, 
 		req2 = req2.WithContext(context.WithValue(req2.Context(), infoKey, info))
 		return req2, info.eff, chk, true
 	case "anthropic":
-		body := rewriteModel(cc.origBody, m.Model)
+		body := rewriteModel(stripGeminiThinkingBlocks(cc.origBody), m.Model)
 		if body == nil {
 			return nil, "", dialCheck{}, false
 		}

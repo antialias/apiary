@@ -519,7 +519,7 @@ func (tn *tenant) tapTurn(ctx context.Context, r *http.Request, body []byte, mod
 		// Known limit: a mid-request class cross INTO codex (the member ladder) keeps
 		// the pre-flight label; the response events' model_stream makes the
 		// disagreement visible.
-		_, id.translated = info.wire.(codexWire)
+		id.translated = isTranslatedWire(info.wire)
 		switch {
 		case info.classCtx != nil:
 			if m := info.classCtx.member.Model; m != "" {

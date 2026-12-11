@@ -62,7 +62,32 @@ type wire interface {
 // translatingWires is every wire that can own a hop. Immutable after init and
 // stateless (all mutable credential state lives behind its own mutex), so it is
 // safe to read from any handler or transport goroutine.
-var translatingWires = []wire{codexWire{}}
+var translatingWires = []wire{codexWire{}, googleWire{}}
+
+// isTranslatedWire reports whether w translates chat requests/responses
+// between Anthropic and an upstream dialect (codex or google gemini).
+func isTranslatedWire(w wire) bool {
+	switch w.(type) {
+	case codexWire, googleWire:
+		return true
+	}
+	return false
+}
+
+// streamClientWire is a translated chat wire that knows whether the client
+// requested SSE streaming (used to score aggregated non-stream responses).
+type streamClientWire interface {
+	clientStream(info reqInfo) bool
+}
+
+// The headers a paid trip puts on a response it answers with: the refusal's
+// shape (the wire's own word for what happened) and the upstream's own code
+// for it, when it named one. Shared so googleRefusal can read them in both
+// editions.
+const (
+	tripShapeHeader = "X-Switch-Trip-Shape"
+	tripCodeHeader  = "X-Switch-Trip-Code"
+)
 
 // refusingWire is a wire with its own refusal adapter (refusal.go,
 // rungRefusal), for a provider whose refusals no core adapter reads.
@@ -118,15 +143,18 @@ func (bearerWire) translate(resp *http.Response, _ reqInfo) *http.Response { ret
 func (bearerWire) reauth(*http.Request) bool                               { return false }
 
 // wireNamesAccount: the provider's wire signs with the key of the account
-// its dial picked (bearerWire), so the dial names that account even for a
-// member the brain gave no pool view.
+// its dial picked (bearerWire, googleWire), so the dial names that account
+// even for a member the brain gave no pool view.
 func wireNamesAccount(provider string) bool {
 	p := providerByName(provider)
 	if p == nil {
 		return false
 	}
-	_, ok := p.wire.(bearerWire)
-	return ok
+	switch p.wire.(type) {
+	case bearerWire, googleWire:
+		return true
+	}
+	return false
 }
 
 // prepare fetches the key of the account the dial picked: an account the
@@ -135,7 +163,7 @@ func wireNamesAccount(provider string) bool {
 // anyone else's. A hop the dial named no account for is refused: there is no
 // account to sign it as.
 func (w bearerWire) prepare(info *reqInfo, body []byte, _ string) string {
-	info.body = body
+	info.body = stripGeminiThinkingBlocks(body)
 	account := info.poolAccount
 	if account == "" {
 		return "no account was dialled for this member"
@@ -177,7 +205,7 @@ func (localWire) owns(*http.Request) bool   { return false }
 func (localWire) reauth(*http.Request) bool { return false }
 
 func (localWire) prepare(info *reqInfo, body []byte, _ string) string {
-	info.body = body
+	info.body = stripGeminiThinkingBlocks(body)
 	return ""
 }
 

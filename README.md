@@ -9,7 +9,7 @@ pool of model accounts. It is two services:
   account and forwards it. When an account runs out or fails, it moves to the class's next
   member, and it reports what it served to the brain.
 - **`brain/`, the brain** (Python, standard library only). It keeps the accounts (Anthropic API
-  keys, Claude-plan sign-ins, Codex, Kimi, a local model) and polls their usage windows. It
+  keys, Claude-plan sign-ins, Codex, Kimi, Google Gemini API, a local model) and polls their usage windows. It
   publishes `/preferred`, which says which account each class should use now and what each
   account may spend.
 
@@ -60,7 +60,7 @@ with the switch key and the tenant it reads from the volume:
   order that rule takes them, each with its status and its key's last four characters. API
   keys come after the Claude subscriptions, by name; every other provider keeps the account
   in use until it runs low or can't be used. There is no order to set.
-- `add` is for API keys (`anthropic-api`, `kimi`). Add `-T` to `exec` when you pipe the key in.
+- `add` is for API keys (`anthropic-api`, `kimi`, `google`). Add `-T` to `exec` when you pipe the key in.
 - `sign-in` signs in a Claude or ChatGPT login (below). With a name, it signs that account in
   again.
 - `add` and `sign-in` wait up to 90 s for the account's first check after the save and say

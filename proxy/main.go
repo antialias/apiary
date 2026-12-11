@@ -1385,8 +1385,8 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// collapses the upstream SSE into one JSON reply inside translate, so
 		// the tap never sees it — score off the translated status here. Head
 		// rows (non-200 upstream) were already recorded at the head site.
-		if info.classCtx != nil && info.classCtx.tenant.health != nil && upstreamStatus == 200 {
-			if cw, ok := w.(codexWire); ok && !cw.clientStream(info) {
+		if info.classCtx != nil && info.classCtx.tenant.health != nil && upstreamStatus == 200 && info.imageModel == "" {
+			if sw, ok := w.(streamClientWire); ok && !sw.clientStream(info) {
 				cc := info.classCtx
 				skey := cc.served.snapshot().member
 				hs := &hopScore{ctx: hop.Context(), key: skey, cc: cc, lease: cc.leaseFor(skey)}
@@ -1770,7 +1770,7 @@ func (t *failoverTransport) tripWithReauth(req *http.Request) (*http.Response, e
 // tripHop is tripWithReauth's hop, within whatever deadline it was given.
 func (t *failoverTransport) tripHop(req *http.Request) (*http.Response, error) {
 	if info, ok := req.Context().Value(infoKey).(reqInfo); ok {
-		if tw, ok := info.wire.(tripWire); ok && info.wire.owns(req) {
+		if tw, ok := info.wire.(tripWire); ok && info.wire.owns(req) && info.imageModel != "" {
 			return tw.trip(req, info)
 		}
 	}
@@ -2842,9 +2842,13 @@ func requestHandler(proxy http.Handler) http.Handler {
 						// its incumbent for everyone else.
 						tn.noteEffective(lane, effective, reason)
 					}
-					// Anthropic lane (wire==nil): optionally force the 1h prompt-cache TTL.
-					// Rewrite `body` so BOTH the first send (r.Body) and the 429 replay
-					// (reqInfo.body) carry it; the matching beta goes on in Rewrite.
+					// Anthropic lane (wire==nil): strip any apg1: Gemini thought-signature
+					// carriers before forwarding to Anthropic, and optionally force 1h TTL.
+					if nb := stripGeminiThinkingBlocks(body); !bytes.Equal(nb, body) {
+						body = nb
+						r.Body = io.NopCloser(bytes.NewReader(body))
+						r.ContentLength = int64(len(body))
+					}
 					if forceCache1h {
 						if nb := force1hCacheControl(body); len(nb) != len(body) {
 							body = nb
