@@ -334,6 +334,34 @@ func TestGeminiThreadContinueLocalReject(t *testing.T) {
 	}
 }
 
+func TestGeminiSystemStripsBillingHeaderForCache(t *testing.T) {
+	body := []byte(`{
+		"model": "gemini-4-neon",
+		"system": [
+			{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.345; cc_entrypoint=cli; cch=ab12f;"},
+			{"type": "text", "text": "You are a helpful coding assistant."}
+		],
+		"messages": [{"role": "user", "content": "hi"}]
+	}`)
+	enc, _, _, err := translateAnthropicToGemini(body)
+	if err != nil {
+		t.Fatalf("translateAnthropicToGemini: %v", err)
+	}
+	var out struct {
+		SystemInstruction struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"systemInstruction"`
+	}
+	if err := json.Unmarshal(enc, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.SystemInstruction.Parts) != 1 || out.SystemInstruction.Parts[0].Text != "You are a helpful coding assistant." {
+		t.Fatalf("systemInstruction = %+v, want billing header stripped", out.SystemInstruction)
+	}
+}
+
 func TestGeminiThoughtSignatureRoundTripAndStrip(t *testing.T) {
 	// 1. Gemini SSE returns thought+sig, functionCall+sig, then text.
 	sse := "data: {\"responseId\":\"r1\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"checking files\",\"thoughtSignature\":\"SIG_THOUGHT_1\"}]}}]}\n\n" +

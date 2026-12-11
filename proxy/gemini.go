@@ -452,7 +452,7 @@ func translateAnthropicToGemini(body []byte) ([]byte, bool, string, error) {
 	}
 
 	out := map[string]any{"contents": contents}
-	if sys := flattenText(ar.System); sys != "" {
+	if sys := flattenGeminiSystem(ar.System); sys != "" {
 		out["systemInstruction"] = map[string]any{
 			"parts": []map[string]any{{"text": sys}},
 		}
@@ -506,6 +506,27 @@ func translateAnthropicToGemini(body []byte) ([]byte, bool, string, error) {
 		return nil, false, "", err
 	}
 	return enc, ar.Stream, ar.Model, nil
+}
+
+// flattenGeminiSystem joins system text blocks while stripping Claude Code's
+// per-turn x-anthropic-billing-header block (whose changing cch/turn hash at
+// byte 0 of systemInstruction otherwise busts Gemini's 95% implicit prefix cache).
+func flattenGeminiSystem(raw json.RawMessage) string {
+	blocks, err := anthBlocks(raw)
+	if err != nil {
+		return ""
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		if b.Type != "text" || b.Text == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(b.Text), "x-anthropic-billing-header:") {
+			continue
+		}
+		parts = append(parts, b.Text)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func geminiToolResultParts(raw json.RawMessage) (string, []map[string]any) {
