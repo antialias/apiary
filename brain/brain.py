@@ -5,7 +5,7 @@ import sys
 
 import claude_usage_exporter as core
 # Registration order is the order every payload lists providers in: brain_household.py's, less its own.
-from providers import anthropic_subscription, kimi, codex, local, anthropic_api  # noqa: F401 — each registers itself
+from providers import anthropic_subscription, kimi, codex, google_api, local, anthropic_api  # noqa: F401 — each registers itself
 
 if __name__ == "__main__":
     try:

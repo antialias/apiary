@@ -67,6 +67,7 @@ __import__(os.environ.get("BRAIN_TEST_EDITION", "brain"))
 from providers import anthropic_api as papi  # noqa: E402
 from providers import anthropic_subscription as psub  # noqa: E402
 from providers import codex as pcodex  # noqa: E402
+from providers import google_api as pgoogle  # noqa: E402
 from providers import kimi as pkimi  # noqa: E402
 from providers import local as plocal  # noqa: E402
 import tenancy  # noqa: E402
@@ -146,6 +147,8 @@ def read(r):
         r["reading"] = READERS[r["provider"]](r, raw, as_of)
     elif r.get("provider") == "anthropic-api":
         r["reading"] = papi._reading(as_of)
+    elif r.get("provider") == "google":
+        r["reading"] = pgoogle._google_reading(as_of)
     elif r.get("provider") == "local":
         r["reading"] = plocal._local_reading(as_of)
     else:
@@ -4368,7 +4371,7 @@ class TestProviderRegistry(unittest.TestCase):
 
     def test_registry_members(self):
         # #72: anthropic joins as an auth FACADE — registered, never polled here.
-        self.assertEqual(set(ex.PROVIDERS), {"kimi", "gpt", "anthropic", "local", "anthropic-api"})
+        self.assertEqual(set(ex.PROVIDERS), {"kimi", "gpt", "anthropic", "google", "local", "anthropic-api"})
 
     def test_poll_dispatch_identity(self):
         self.assertEqual(ex.PROVIDERS["kimi"]["poll"], pkimi.KEYS.poll, "Kimi polls on the keyring")
@@ -4380,7 +4383,7 @@ class TestProviderRegistry(unittest.TestCase):
         self.assertIsNone(ex.PROVIDERS["anthropic"]["poll"])
         self.assertTrue(ex.PROVIDERS["anthropic"]["enabled"](T))
         self.assertNotIn("anthropic", ex._provider_poll_targets(T))
-        self.assertEqual(set(ex._pollable_provider_ids()), {"kimi", "gpt", "local"})
+        self.assertEqual(set(ex._pollable_provider_ids()), {"kimi", "gpt", "google", "local"})
 
     def test_kimi_enabled_is_live(self):
         set_kimi_key("sk-kimi-testdeadbeef")
@@ -6519,7 +6522,7 @@ class TestPreferredProvidersRollbackSafety(AuthHTTP):
         migrated = ex._migrate_state(
             {"providers": {"anthropic": {"account": "x"}, "kimi": {"account": "kimi"}}},
             ex._lane_names, [], ex._pollable_provider_ids())
-        self.assertEqual(set(migrated["providers"]), {"kimi", "gpt", "local"})
+        self.assertEqual(set(migrated["providers"]), {"kimi", "gpt", "google", "local"})
 
 
 class TestAuthProvidersEndpoint(AuthHTTP):
@@ -6543,7 +6546,7 @@ class TestAuthProvidersEndpoint(AuthHTTP):
     def test_every_provider_appears_with_accounts_and_descriptor(self):
         code, d = self.get("/auth/providers", key="test-switch-key")
         self.assertEqual(code, 200)
-        self.assertEqual(set(d["providers"]), {"anthropic", "anthropic-api", "kimi", "gpt"})
+        self.assertEqual(set(d["providers"]), {"anthropic", "anthropic-api", "google", "kimi", "gpt"})
         anth = d["providers"]["anthropic"]
         self.assertEqual({a["name"] for a in anth["accounts"]}, {ACCT_A, ACCT_B})
         self.assertEqual(anth["enroll"]["flow"], "paste-code")
@@ -6729,7 +6732,7 @@ class TestAuthPendingIsolation(AuthHTTP):
     def test_unknown_provider_404s_with_the_roster(self):
         code, d = self.post("/auth/nope/begin", {}, key="test-switch-key")
         self.assertEqual(code, 404)
-        self.assertEqual(d["providers"], ["anthropic", "anthropic-api", "gpt", "kimi"])
+        self.assertEqual(d["providers"], ["anthropic", "anthropic-api", "google", "gpt", "kimi"])
 
     def test_mutations_require_the_key(self):
         code, _ = self.post("/auth/kimi/begin", {})
@@ -20645,6 +20648,66 @@ class TestProbesSchedule(HTTPBase):
         # a took sent again closes nothing, and the pass's end opens asking again
         self.report(took=at)
         self.assertEqual(self.call("POST", "/probes/ask", {})[0], 200, "the pass ended: asking is open again")
+
+
+class TestGoogleChatDriver(unittest.TestCase):
+    """Shared providers/google_api.py: Gemini 4 chat models share the api-kind
+    account, usd balance pot and ledger budget gate in both editions."""
+
+    def test_google_chat_modality_and_class_validation(self):
+        self.assertEqual(ex._account_kind("google"), "api")
+        self.assertEqual(ex._money_pot("google"), "balance")
+        for m in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"):
+            self.assertEqual(ex._model_modality("google", m), "chat")
+        self.assertEqual(ex._model_modality("google", "gemini-nano-banana-2.1"), "image")
+        cfg = [{
+            "class": "gemini",
+            "display": "Gemini",
+            "members": [{
+                "priority": 1,
+                "kind": "provider",
+                "provider": "google",
+                "model": "gemini-4-neon",
+                "context_window": 1048576,
+                "anthropic_token_ratio": 0.91,
+                "calibrated_at": "2026-12-11",
+                "calibration_ref": "Gemini 4 countTokens over Anthropic count_tokens",
+                "pay": ["google/*"],
+            }],
+        }]
+        self.assertEqual(ex._validate_classes_doc(T, cfg), [])
+
+    def test_google_chat_budget_gate_and_multi_account_walk(self):
+        cfg = [{
+            "class": "gemini",
+            "display": "Gemini",
+            "members": [{
+                "priority": 1,
+                "kind": "provider",
+                "provider": "google",
+                "model": "gemini-4-neon",
+                "context_window": 1048576,
+                "anthropic_token_ratio": 0.91,
+                "pay": ["google/*"],
+            }],
+        }]
+        g1 = read({"name": "g-one", "kind": "provider", "provider": "google", "ok": 1,
+                   "ts": time.time(), "good_ts": time.time(), "raw": {}})
+        g2 = read({"name": "g-two", "kind": "provider", "provider": "google", "ok": 1,
+                   "ts": time.time(), "good_ts": time.time(), "raw": {}})
+        classes_reset(opus_acct(30, resets=True), g1, g2, cfg=cfg)
+        roster = dict(ROSTER, **{"g-one": "google", "g-two": "google"})
+        install_money({"pots": {"g-one/balance": {"topup": "off", "budget": 1},
+                                "g-two/balance": {"topup": "off", "budget": 1}}})
+        ex.compute_preferred(T)
+        self.assertEqual(route_check("gemini/google/gemini-4-neon", "g-one")["check"], "paid")
+        entry = {"id": "e1", "at": time.time(), "account": "g-one", "pot": "balance",
+                 "route": "gemini/google/gemini-4-neon", "unit": "usd",
+                 "charge": 1.0, "basis": "derived"}
+        ex.ledger_accept(T, [entry], roster, time.time())
+        ex.compute_preferred(T)
+        self.assertEqual(route_check("gemini/google/gemini-4-neon", "g-one")["check"], "no")
+        self.assertEqual(route_check("gemini/google/gemini-4-neon", "g-two")["check"], "paid")
 
 
 if __name__ == "__main__":
