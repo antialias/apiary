@@ -574,11 +574,17 @@ def _guidance_error(guidance):
 
 def _member_id(m):
     """Stable member identity for bindings/pins — survives priority renumbering
-    in classes.json: 'lane:<lane>' for anthropic members, '<provider>/<model>'
-    for provider members. A route of a class is "<class>/<member id>"
-    (quota-model 50 §1.9)."""
+    in classes.json: 'lane:<lane>' for anthropic members, 'harness:<h>:<target>'
+    (with '/<model>' when model is set) for harness members, and
+    '<provider>/<model>' for provider members. A route of a class is
+    "<class>/<member id>" (quota-model 50 §1.9)."""
     if m.get("kind") == "anthropic":
         return f"lane:{m['lane']}"
+    if m.get("kind") == "harness":
+        target = f"class:{m['class']}" if m.get("class") else str(m.get("account"))
+        base = f"harness:{m.get('harness')}:{target}"
+        model = m.get("model")
+        return f"{base}/{model}" if model else base
     return f"{m.get('provider')}/{m.get('model')}"
 
 
@@ -605,10 +611,16 @@ _LAN_ONLY_REASON = ("lan_only is retired: each tenant has its own classes, and `
 _ONBOARDING_MEMBER_REASON = ("onboarding marks a class the operator offers to new members; "
                              "only the LAN tenant's document carries it")
 
-# What a class's requests are (quota-model 50 §2.9): "chat" (the default) or
-# "image", the image door's class. A token window and r_p measure chat bodies,
-# so an image member declares neither, and only a provider makes images.
-_REQUEST_KINDS = ("chat", "image")
+# What a class's requests are (quota-model 50 §2.9, C18): "chat" (the default),
+# "image" (the image door's class), or "task" (whole-harness task delegation).
+# A token window and r_p measure chat bodies, so image and task members declare
+# neither.
+_REQUEST_KINDS = ("chat", "image", "task")
+# The harnesses a task class member may name, mapped to the brain provider whose
+# accounts back them (None for claude-code, which delegates to a chat class).
+_HARNESS_PROVIDERS = {"antigravity": "antigravity", "codex": "gpt", "claude-code": None}
+_HARNESS_MODES = ("default", "accept-edits", "auto", "skip-permissions", "plan")
+_HARNESS_ONLY_MEMBER_KEYS = ("harness", "account", "class", "mode", "effort")
 # The image door's default class (the proxy's hpImagesDefaultClass): a request
 # that names no class is routed here, so a chat class under this name would
 # serve the door nothing. Every other image class is reached by its own name
@@ -628,7 +640,7 @@ _CHAT_ONLY_MEMBER_KEYS = ("context_window", "anthropic_token_ratio", "calibrated
 _MEMBER_KEYS = frozenset((
     "priority", "kind", "lane", "model", "provider", "context_window",
     "anthropic_token_ratio", "reserve_ceiling", "calibrated_at", "calibration_ref",
-    "pay", "stop_at"))
+    "pay", "stop_at", "harness", "account", "class", "mode", "effort"))
 _SPEND_CREDITS_REASON = ("spend_credits is retired: `pay` lists the money pots a route may "
                          "draw (name the member's pots there instead)")
 
@@ -714,15 +726,20 @@ def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
     rk = c.get("request_kind", "chat")
     if rk not in _REQUEST_KINDS:
         return f"request_kind must be one of {', '.join(_REQUEST_KINDS)}"
-    if c.get("order", "funding") not in _CLASS_ORDERS:
+    default_order = "priority" if rk == "task" else "funding"
+    order = c.get("order", default_order)
+    if order not in _CLASS_ORDERS:
         return f"order must be one of {', '.join(_CLASS_ORDERS)}"
     image = rk == "image"
+    task = rk == "task"
+    if task and order != "priority":
+        return "a task class must use order 'priority' (by-report harness readings rank last under 'funding')"
     if name == IMAGE_CLASS and not image:
         return f"class {IMAGE_CLASS!r} is the image door's default: its request_kind must be image"
     members = c.get("members")
     if not isinstance(members, list) or not members:
         return "members must be a non-empty array"
-    prios = set()
+    prios, seen_mids = set(), set()
     for i, m in enumerate(members):
         where = f"members[{i}]"
         if not isinstance(m, dict):
@@ -741,8 +758,21 @@ def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
             for k in _CHAT_ONLY_MEMBER_KEYS:
                 if k in m:
                     return f"{where}: {k} measures a chat body's tokens — an image member has none"
+        if task:
+            if m.get("kind") != "harness":
+                return f"{where}: a task class has harness members only"
+            for k in _CHAT_ONLY_MEMBER_KEYS:
+                if k in m:
+                    return f"{where}: {k} measures a chat body's tokens — a task member has none"
+            for k in ("lane", "provider"):
+                if k in m:
+                    return f"{where}: {k} is not valid on a harness member"
+        else:
+            for k in _HARNESS_ONLY_MEMBER_KEYS:
+                if k in m:
+                    return f"{where}: {k} is valid on harness members of a task class only"
         cw = m.get("context_window")
-        if not image and (isinstance(cw, bool) or not isinstance(cw, int) or cw <= 0):
+        if not image and not task and (isinstance(cw, bool) or not isinstance(cw, int) or cw <= 0):
             return f"{where}: context_window must be a declared positive int (never inferred)"
         # Optional reserve ceiling (#33): the utilization % past which this member
         # stops being a PREFERENCE, holding the rest of its window back. Absent or
@@ -807,8 +837,40 @@ def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
                 v = m.get(k)
                 if v is not None and (not isinstance(v, str) or not v.strip()):
                     return f"{where}: {k} must be a non-empty string when present"
+        elif kind == "harness":
+            if not task:
+                return f"{where}: kind 'harness' is valid in a request_kind 'task' class only"
+            h = m.get("harness")
+            if h not in _HARNESS_PROVIDERS:
+                return f"{where}: harness must be one of {', '.join(sorted(_HARNESS_PROVIDERS))}"
+            has_acct = m.get("account") is not None
+            has_cls = m.get("class") is not None
+            if has_acct == has_cls:
+                return f"{where}: a harness member must declare exactly one of 'account' or 'class'"
+            if _HARNESS_PROVIDERS[h] is None:
+                if not has_cls:
+                    return f"{where}: harness {h!r} delegates through a chat class (declare 'class', not 'account')"
+                if not isinstance(m["class"], str) or not m["class"].strip():
+                    return f"{where}: class must be a non-empty string"
+            else:
+                if not has_acct:
+                    return f"{where}: harness {h!r} runs on an account (declare 'account', not 'class')"
+                if not isinstance(m["account"], str) or not m["account"].strip():
+                    return f"{where}: account must be a non-empty string"
+            mv = m.get("model")
+            if mv is not None and (not isinstance(mv, str) or not mv.strip()):
+                return f"{where}: model must be a non-empty string or null"
+            mode = m.get("mode")
+            if mode not in _HARNESS_MODES:
+                return f"{where}: mode must be one of {', '.join(_HARNESS_MODES)}"
+            if not isinstance(m.get("effort"), bool):
+                return f"{where}: effort must be a boolean"
+            mid = _member_id(m)
+            if mid in seen_mids:
+                return f"{where}: duplicate member {mid!r}"
+            seen_mids.add(mid)
         else:
-            return f"{where}: kind must be 'anthropic' or 'provider'"
+            return f"{where}: kind must be 'anthropic', 'provider' or 'harness'"
     return None
 
 
@@ -864,12 +926,25 @@ def _normalize_classes(raw, warnings=None, *, lan):
             guidance = guidance.strip()
         rk = c.get("request_kind", "chat")
         image = rk == "image"
+        task = rk == "task"
         members = []
         for m in sorted(c["members"], key=lambda m: m["priority"]):
-            keep = (("priority", "kind", "context_window", "lane", "model") if m["kind"] == "anthropic"
-                    else ("priority", "kind", "provider", "model") if image
-                    else ("priority", "kind", "context_window", "provider", "model"))
-            norm = {k: m[k] for k in keep}
+            if m["kind"] == "harness":
+                norm = {
+                    "priority": m["priority"],
+                    "kind": "harness",
+                    "harness": m["harness"],
+                    "account": m["account"].strip() if isinstance(m.get("account"), str) else None,
+                    "class": m["class"].strip() if isinstance(m.get("class"), str) else None,
+                    "model": m["model"].strip() if isinstance(m.get("model"), str) else None,
+                    "mode": m["mode"],
+                    "effort": bool(m["effort"]),
+                }
+            else:
+                keep = (("priority", "kind", "context_window", "lane", "model") if m["kind"] == "anthropic"
+                        else ("priority", "kind", "provider", "model") if image
+                        else ("priority", "kind", "context_window", "provider", "model"))
+                norm = {k: m[k] for k in keep}
             # reserve_ceiling is OPTIONAL, so it must NOT join `keep` — every key
             # there is guaranteed by _class_error, and this comprehension would
             # KeyError on any member that omits an optional one. That raise is
@@ -894,9 +969,9 @@ def _normalize_classes(raw, warnings=None, *, lan):
                 for k in ("calibrated_at", "calibration_ref"):
                     if isinstance(m.get(k), str):
                         norm[k] = m[k].strip()
-            if image:
-                # An image member has no token window (§2.9): the keys stay,
-                # null, so the member shape downstream is uniform.
+            if image or task:
+                # An image or task member has no token window (§2.9, C18): the
+                # keys stay, null, so the member shape downstream is uniform.
                 norm["context_window"] = norm["anthropic_token_ratio"] = norm["effective_window"] = None
                 members.append(norm)
                 continue
@@ -910,9 +985,10 @@ def _normalize_classes(raw, warnings=None, *, lan):
             members.append(norm)
         name = c["class"]
         seen.add(name)
-        if image:
+        if image or task:
             out.append({"class": name, "display": str(c.get("display") or name),
-                        "guidance": guidance, "request_kind": rk, "order": c.get("order", "funding"),
+                        "guidance": guidance, "request_kind": rk,
+                        "order": c.get("order", "priority" if task else "funding"),
                         "context_window": None,
                         "floor_member": None, "units": None, "members": members})
             continue
@@ -1043,6 +1119,17 @@ def _validate_classes_doc(t, doc):
     if errors:
         return errors
     classes, lane_settings = _normalize_classes_doc(doc, [], lan=t.lan)
+    chat_names = {c["class"] for c in classes if c["request_kind"] == "chat"}
+    for c in classes:
+        if c["request_kind"] != "task":
+            continue
+        for i, m in enumerate(c["members"]):
+            if m.get("class") and m["class"] not in chat_names:
+                errors.append(
+                    f"classes ({c['class']!r}) members[{i}]: class {m['class']!r} "
+                    "must name a chat class in this document")
+    if errors:
+        return errors
     return _settings_problems(t, classes, lane_settings)[0]
 
 
@@ -1214,6 +1301,9 @@ def _starter(lan_doc, live):
         members = []
         for m in c.get("members") or []:
             mid = _member_id(m)
+            if m.get("kind") == "harness":
+                dropped.append({"class": name, "member": mid, "why": "not_connectable"})
+                continue
             provider = "anthropic" if m.get("kind") == "anthropic" else m.get("provider")
             if not _connectable(provider):
                 dropped.append({"class": name, "member": mid, "why": "not_connectable"})
@@ -1280,6 +1370,8 @@ def _catalog():
                 if m["lane"] not in lanes and _connectable("anthropic"):
                     lanes[m["lane"]] = {"model": m["model"], "context_window": m["context_window"]}
                 continue
+            if m["kind"] == "harness":
+                continue
             mid = _member_id(m)
             if mid in models or not _connectable(m["provider"]):
                 continue
@@ -1343,8 +1435,8 @@ def _consumer_error(c, seen_ids):
     if cid in seen_ids:
         return "duplicate consumer id"
     rs = c.get("request_shape")
-    if rs not in ("claude-code", "other", "image"):
-        return "request_shape must be 'claude-code', 'other' or 'image'"
+    if rs not in ("claude-code", "other", "image", "task"):
+        return "request_shape must be 'claude-code', 'other', 'image' or 'task'"
     members = c.get("members")
     if not isinstance(members, list):
         return "members must be an array of refs"
@@ -1459,6 +1551,7 @@ def _consumers_view(consumers, classes):
     anthropic_classes = {c["class"] for c in classes
                          if any(m.get("kind") == "anthropic" for m in c["members"])}
     image_classes = {c["class"] for c in classes if c["request_kind"] == "image"}
+    task_classes = {c["class"] for c in classes if c["request_kind"] == "task"}
     out = []
     for c in consumers:
         warnings = list(c.get("warnings") or [])
@@ -1471,15 +1564,26 @@ def _consumers_view(consumers, classes):
                     warnings.append(f"dangling ref {ref!r}: unknown lane {key!r}")
                 elif c["request_shape"] == "image":
                     warnings.append(f"lane {key!r} makes no images — a dead ref for this image consumer")
+                elif c["request_shape"] == "task":
+                    warnings.append(f"lane {key!r} serves chat requests — a dead ref for this task consumer")
             else:
                 status = "ok" if key in class_names else "dangling"
                 if status == "dangling":
                     warnings.append(f"dangling ref {ref!r}: no such class (create it, or edit this consumer)")
                 elif (c["request_shape"] == "image") != (key in image_classes):
                     # §2.9: the image door serves only image classes, and the
-                    # chat doors never serve one.
+                    # chat/task doors never serve one.
+                    rk = "image" if key in image_classes else ("task" if key in task_classes else "chat")
                     warnings.append(
-                        f"class {key!r} serves {'image' if key in image_classes else 'chat'} requests "
+                        f"class {key!r} serves {rk} requests "
+                        f"but request_shape is {c['request_shape']!r} — a dead ref for this consumer")
+                elif c["request_shape"] == "task" and key not in task_classes:
+                    warnings.append(
+                        f"class {key!r} serves chat requests "
+                        f"but request_shape is 'task' — a dead ref for this consumer")
+                elif key in task_classes and c["request_shape"] not in ("task", "claude-code"):
+                    warnings.append(
+                        f"class {key!r} serves task requests "
                         f"but request_shape is {c['request_shape']!r} — a dead ref for this consumer")
                 elif c["request_shape"] != "claude-code" and key in anthropic_classes:
                     warnings.append(
@@ -3412,6 +3516,11 @@ def _class_member_targets(member, snap):
     if member.get("kind") == "provider":
         return [r for r in snap
                 if _target_kind(r) == "provider" and r.get("provider") == member.get("provider")]
+    if member.get("kind") == "harness":
+        acct = member.get("account")
+        if acct:
+            return [r for r in snap if r.get("name") == acct]
+        return []
     return [r for r in snap if _target_kind(r) == "anthropic_account"]
 
 
@@ -4056,6 +4165,15 @@ def _account_standing(t, name, res, provider, now):
                 "money": {_money_pot(provider): {"open": None, "balance": None, "unit": None}},
                 "beside": [], "models": {}}
     if standing["as_of"] is None:
+        prov_row = PROVIDERS.get(provider) or {}
+        if prov_row.get("report_only") and prov_row.get("base_reading"):
+            base_rd = prov_row["base_reading"](t, name)
+            if base_rd:
+                for k in ("kind", "source", "plan", "beside", "models"):
+                    standing[k] = base_rd.get(k, standing[k])
+                for pot in base_rd.get("pots") or []:
+                    if pot.get("type") == "money":
+                        standing["money"][pot["id"]] = _standing_pot(pot)
         return standing
     for k in ("kind", "source", "plan", "beside", "models"):
         standing[k] = rd.get(k, standing[k])
@@ -4077,11 +4195,17 @@ def _account_standing(t, name, res, provider, now):
 
 def _account_roster(t, snap):
     """{account: provider} for every account the brain knows: Anthropic accounts
-    in the creds cache, every enabled provider poll target, and anything with a
-    reading. An account listed but not yet read is "never measured"."""
+    in the creds cache, every enabled provider poll target, every enabled
+    report-only provider account, and anything with a reading. An account
+    listed but not yet read is "never measured"."""
     roster = {n: "anthropic" for n in _account_loop_names(t)}
     for name, (pid, _) in _provider_poll_targets(t).items():
         roster[name] = pid
+    for pid, p in PROVIDERS.items():
+        if p.get("report_only") and p["enabled"](t):
+            accounts_fn = p.get("accounts")
+            for acct in (accounts_fn(t) if accounts_fn else ()) or ():
+                roster[acct] = pid
     for r in snap:
         roster[r["name"]] = (r.get("provider") or r["name"]) if _target_kind(r) == "provider" \
             else "anthropic"
@@ -4214,17 +4338,28 @@ def _routes(classes, lane_settings, roster):
             if m["kind"] == "anthropic":
                 lc = _lane_cfg(m["lane"])
                 lane, prov, scope, accts = m["lane"], "anthropic", (lc or {}).get("scope_model"), anth
+            elif m["kind"] == "harness":
+                lane = None
+                prov = _HARNESS_PROVIDERS[m["harness"]]
+                scope = m.get("model")
+                acct = m.get("account")
+                accts = ([acct] if acct and prov and roster.get(acct) == prov else [])
             else:
                 # A provider member's scope is its model: a window the
                 # provider scopes to that model binds it (O-D7), no other.
                 lane, prov, scope = None, m["provider"], m["model"]
                 accts = sorted(n for n, pv in roster.items() if pv == prov)
             rid = f"{c['class']}/{mid}"
-            out[rid] = {"id": rid, "kind": "member", "class": c["class"], "member": mid,
-                        "lane": lane, "provider": prov, "scope": scope, "accounts": accts,
-                        "pay": _pay_pots(m["pay"], roster), "pay_declared": list(m["pay"]),
-                        "stop_at": m["stop_at"],
-                        "priority": m["priority"], "request_kind": c["request_kind"]}
+            route_entry = {"id": rid, "kind": "member", "class": c["class"], "member": mid,
+                           "lane": lane, "provider": prov, "scope": scope, "accounts": accts,
+                           "pay": _pay_pots(m["pay"], roster), "pay_declared": list(m["pay"]),
+                           "stop_at": m["stop_at"],
+                           "priority": m["priority"], "request_kind": c["request_kind"]}
+            if m["kind"] == "harness":
+                route_entry.update(
+                    harness=m["harness"], account=m.get("account"), target_class=m.get("class"),
+                    model=m.get("model"), mode=m["mode"], effort=m["effort"])
+            out[rid] = route_entry
     for lc in _lanes:
         st = lane_settings.get(lc["lane"]) or {}
         rid = f"lane:{lc['lane']}"
@@ -4248,8 +4383,19 @@ def _route_setting_issues(route, roster, standings):
     (stop_at >= 100; no account measured yet). At runtime an error or a
     dangling setting is shown and binds nothing (§1.9)."""
     out = []
+    if route.get("harness") and route.get("account"):
+        h_acct = route["account"]
+        want_prov = route["provider"]
+        if h_acct not in roster:
+            out.append(("dangling", f"account {h_acct!r}: unknown account (not enrolled in {want_prov})"))
+        elif roster[h_acct] != want_prov:
+            out.append(("error", f"account {h_acct!r} is an account of {roster[h_acct]}; "
+                                 f"harness {route['harness']!r} requires a {want_prov} account"))
     for pid in route["pay_declared"]:
         acct, pot = _split_pot(pid)
+        if route["provider"] is None:
+            out.append(("error", f"pay {pid!r}: a class-backed harness member uses its target class's pay settings"))
+            continue
         if pot == PAY_ALL:
             # Every account of provider `acct`: one that can back the route is
             # its own provider's, or for a lane's an Anthropic or lane provider's.
@@ -4378,6 +4524,9 @@ def _member_backing(t, member, snap):
         if not cur:
             return None
         return next((r for r in snap if r["name"] == cur), None)
+    if member.get("kind") == "harness":
+        acct = member.get("account")
+        return next((r for r in snap if r["name"] == acct), None) if acct else None
     ps = t.preferred.get("providers", {}).get(member.get("provider"))
     return _pool_pick(_class_member_targets(member, snap),
                       ps.get("account") if ps else None)
@@ -4396,6 +4545,8 @@ def _member_incumbent(t, member, ctx, rid):
     the member names one of them (the lane's while it is one, else the first
     by name): an unknown use is never 0, but it is no reason to name nobody.
     Caller holds _plock."""
+    if member.get("kind") == "harness":
+        return member.get("account")
     if member.get("kind") != "anthropic":
         return (t.preferred.get("providers", {}).get(member.get("provider")) or {}).get("account")
     cur = (t.preferred["lanes"].get(member["lane"]) or {}).get("account")
@@ -4463,6 +4614,28 @@ def _settings_ctx(t, snap, now, classes, lane_settings, money):
             "ledger": ledger, "classes": classes, "limits": _limit_snap(t, standings, now)}
 
 
+def _harness_class_verdict(t, target_name, ctx):
+    """(account, check, checks, effective) of a class-backed harness member:
+    mirrors the referenced chat class's pointer check, or the best refusal
+    check across its members when unavailable. (None, None, {}, None) when
+    the target chat class is missing."""
+    target = next((c for c in ctx["classes"]
+                   if c["class"] == target_name and c["request_kind"] == "chat"), None)
+    if target is None:
+        return None, None, {}, None
+    tv = _class_verdicts(t, target, ctx)
+    ptr = _class_pointer(target, tv, ctx["money"]["pay_order"])
+    if ptr is not None:
+        v = tv[ptr]
+        return v["account"], v["check"], v["checks"], v["effective"]
+    ordered = [tv[_member_id(m)] for m in target["members"] if tv[_member_id(m)]["check"] is not None]
+    if not ordered:
+        return None, None, {}, None
+    i = best_check([v["check"] for v in ordered])
+    v = ordered[i]
+    return v["account"], v["check"], v["checks"], v["effective"]
+
+
 def _class_verdicts(t, cls, ctx):
     """{member id: {route, checks, account, check, effective}} for one class.
     `check` is the member's verdict (§1.6), `account` the one it came from, and
@@ -4473,16 +4646,22 @@ def _class_verdicts(t, cls, ctx):
         mid = _member_id(m)
         rid = f"{cls['class']}/{mid}"
         route, checks = ctx["routes"][rid], ctx["checks"][rid]
+        if m.get("kind") == "harness" and m.get("class"):
+            acct, verdict, hchecks, eff = _harness_class_verdict(t, m["class"], ctx)
+            out[mid] = {"route": rid, "checks": hchecks, "account": acct, "check": verdict,
+                        "effective": eff, "incumbent": acct}
+            continue
         inc = _member_incumbent(t, m, ctx, rid)
         acct, verdict = _verdict(route, checks, inc)
-        prov = m.get("kind") == "provider"
+        prov = m.get("kind") in ("provider", "harness")
         lc = None if prov else _lane_cfg(m["lane"])
         # `effective` is null when the reading behind it is stale by the
         # dial check's rule (_fresh_for: each binding window's own age), so a
         # frozen number never reads as live; the check's basis says stale,
         # and ranks it after fresh.
         res = ctx["by_name"].get(acct) if acct else None
-        eff = (_account_effective(res, lc, m["model"] if prov else None)
+        eff = ((_reading_effective(res, m.get("model")) if m.get("kind") == "harness"
+                else _account_effective(res, lc, m["model"] if prov else None))
                if _fresh_for(ctx["standings"].get(acct), route["scope"], ctx["now"]) else None)
         out[mid] = {"route": rid, "checks": checks, "account": acct, "check": verdict,
                     "effective": eff, "incumbent": inc}
@@ -5222,6 +5401,12 @@ def _classes_payload(t, snap, now, ctx):
                 v = verdicts[mid]
                 entry = _class_member_entry(m, snap, now, ctx["standings"],
                                             ctx["routes"][v["route"]]["scope"])
+                if m.get("kind") == "harness" and m.get("class"):
+                    entry["targets"] = ({v["account"]: v["effective"]} if v["account"] else {})
+                    chk = (v["check"] or {}).get("check")
+                    entry["usable"] = chk in ("included", "paid")
+                    entry["status"] = ("ok" if entry["usable"]
+                                       else ("no_target" if v["check"] is None else "stale"))
                 entry["id"] = mid
                 entry["route"] = v["route"]
                 entry["scope"] = ctx["routes"][v["route"]]["scope"]
@@ -5606,7 +5791,7 @@ def _notices_views(t, ctx, now):
     return views
 
 
-def _routes_payload(ctx, incumbents):
+def _routes_payload(ctx, incumbents, t=None):
     """The /preferred `routes` key and the route-level warnings: per route its
     settings, every account's check and its verdict. Settings that no longer
     bind (a pay pot whose account left; a stop_at window a reading no longer
@@ -5614,11 +5799,22 @@ def _routes_payload(ctx, incumbents):
     out, all_warnings = {}, []
     for rid, rt in ctx["routes"].items():
         checks = ctx["checks"][rid]
-        inc = incumbents.get(rt["lane"]) if rt["provider"] == "anthropic" \
-            else incumbents.get(f"provider:{rt['provider']}")
-        _, verdict = _verdict(rt, checks, inc)
+        if rt.get("harness") and rt.get("target_class"):
+            if t is not None:
+                _, verdict, checks, _ = _harness_class_verdict(t, rt["target_class"], ctx)
+            else:
+                verdict = None
+        else:
+            inc = (incumbents.get(rt["lane"]) if rt["provider"] == "anthropic"
+                   else (rt.get("account") if rt.get("harness")
+                         else incumbents.get(f"provider:{rt['provider']}")))
+            _, verdict = _verdict(rt, checks, inc)
         warnings = [msg if sev == "warning" else f"{sev}: {msg}"
                     for sev, msg in _route_setting_issues(rt, ctx["roster"], ctx["standings"])]
+        if rt.get("harness") and rt.get("target_class"):
+            if not any(c["class"] == rt["target_class"] and c["request_kind"] == "chat"
+                       for c in ctx["classes"]):
+                warnings.append(f"dangling: target chat class {rt['target_class']!r} not found")
         stop = rt["stop_at"]
         if stop and stop["window"] != "effective" and stop["level"] < 100:
             for a in rt["accounts"]:
@@ -5628,6 +5824,9 @@ def _routes_payload(ctx, incumbents):
                     warnings.append(f"stop_at: window not reported on {a} — no effect there")
         entry = {k: rt[k] for k in ("kind", "class", "member", "lane", "provider", "scope",
                                     "accounts", "pay", "stop_at", "priority", "request_kind")}
+        if rt.get("harness"):
+            for k in ("harness", "account", "target_class", "model", "mode", "effort"):
+                entry[k] = rt.get(k)
         entry.update(checks=checks, check=verdict, warnings=warnings)
         out[rid] = entry
         all_warnings += [f"{rid}: {w}" for w in warnings]
@@ -5765,7 +5964,8 @@ def _preferred_payload(t):
     p["lanes"] = lanes_out
     p["classes"] = _classes_payload(t, snap, now, ctx)
     p["accounts"] = ctx["standings"]
-    p["routes"], route_warnings = _routes_payload(ctx, incumbents)
+    with t.plock:
+        p["routes"], route_warnings = _routes_payload(ctx, incumbents, t=t)
     p["pay_order"] = list(ctx["money"]["pay_order"])
     p["pots"], money_issues = _pots_payload(ctx)
     p["ledger"] = ctx["ledger"]
@@ -5864,15 +6064,24 @@ _REPORT_LIMIT_RE = re.compile(r"(model|pool):(.+)")  # fullmatch
 
 def _report_window(wid):
     """A window a reading may add where the poll carries none, by its id, in
-    the reading's shape: five_hour, seven_day and scoped:<scope>, with their
-    period and scope (the proxy's windowFor). None for any other id."""
+    the reading's shape: five_hour, seven_day, scoped:<scope> (7d), and
+    scoped:<scope>:5h / scoped:<scope>:7d, with their period and scope (the
+    proxy's windowFor). None for any other id."""
     if wid == "five_hour":
         return _window(wid, 18000, None, None, None, refill="at_once", anchor="first_use")
     if wid == "seven_day":
         return _window(wid, 604800, None, None, None, refill="at_once", anchor="fixed")
     if wid.startswith("scoped:") and len(wid) > len("scoped:"):
-        sc = wid[len("scoped:"):]
-        return _window(wid, 604800, None, None, None, scope=sc, aliases=SCOPE_ALIASES.get(sc),
+        rest = wid[len("scoped:"):]
+        if rest.endswith(":5h") and len(rest) > 3:
+            sc = rest[:-3]
+            return _window(wid, 18000, None, None, None, scope=sc, aliases=SCOPE_ALIASES.get(sc),
+                           refill="at_once", anchor="first_use")
+        if rest.endswith(":7d") and len(rest) > 3:
+            sc = rest[:-3]
+            return _window(wid, 604800, None, None, None, scope=sc, aliases=SCOPE_ALIASES.get(sc),
+                           refill="at_once", anchor="fixed")
+        return _window(wid, 604800, None, None, None, scope=rest, aliases=SCOPE_ALIASES.get(rest),
                        refill="at_once", anchor="fixed")
     return None
 
@@ -5884,8 +6093,10 @@ def _report_window_problem(acct, provider, rd, wid):
         return "window must be the brain's window id"
     if _account_kind(provider) == "api":
         return f"{acct} is an api account: it has no allowance window"
+    report_only = bool((PROVIDERS.get(provider) or {}).get("report_only"))
     if wid in _reading_windows(rd) or (_report_window(wid) is not None and
-                                       (provider == "anthropic" or not wid.startswith("scoped:"))):
+                                       (provider == "anthropic" or report_only
+                                        or not wid.startswith("scoped:"))):
         return None
     return f"unknown window {wid!r} on {acct}"
 
@@ -5953,6 +6164,11 @@ def _report_event(t, ev, roster, by_name, now, reporter=None):
         return _report_served(t, ev, acct, roster[acct], reporter)
     res = by_name.get(acct) or {}
     rd, good = res.get("reading"), res.get("good_ts")
+    prov_row = PROVIDERS.get(roster[acct]) or {}
+    if prov_row.get("report_only"):
+        if rd is None and prov_row.get("base_reading"):
+            rd = prov_row["base_reading"](t, acct)
+        good = 0.0
     measured = rd is not None and good is not None
     if kind == "reading" and "pot" in ev:
         return _report_credits(t, ev, acct, roster[acct], rd, measured, good, at, now)
@@ -11953,14 +12169,39 @@ def _reported_result(res, rep):
     return dict(res, reading=rd, reported_as_of=reported_as_of)
 
 
-def _reported_snap(t, snap):
+def _reported_snap(t, snap, roster=None):
     """The poll results with the reported readings merged in (a new list;
-    _state is never touched)."""
+    _state is never touched). Report-only accounts (poll=None, readings built
+    solely from POST /reports) synthesize a result from their base_reading once
+    at least one window reading with used_pct has arrived."""
     with t.reports_lock:
         if not t.reported:
             return list(snap)
         rep = copy.deepcopy(t.reported)
-    return [_reported_result(r, rep[r["name"]]) if r.get("name") in rep else r for r in snap]
+    out = [_reported_result(r, rep[r["name"]]) if r.get("name") in rep else r for r in snap]
+    seen = {r.get("name") for r in snap}
+    for acct, pid in (roster or {}).items():
+        if acct in seen or acct not in rep:
+            continue
+        prov_row = PROVIDERS.get(pid) or {}
+        if not prov_row.get("report_only") or not prov_row.get("base_reading"):
+            continue
+        wins = rep[acct].get("windows") or {}
+        used_ats = [f["used_pct"]["at"] for f in wins.values() if f.get("used_pct")]
+        if not used_ats:
+            continue
+        base_rd = prov_row["base_reading"](t, acct)
+        if base_rd is None:
+            continue
+        latest_at = max(used_ats)
+        base_res = {"name": acct, "kind": "provider", "provider": pid, "ok": 1,
+                    "ts": latest_at, "good_ts": 0.0, "stale": 0, "http": 0,
+                    "err": "", "retry_after": None, "reading": base_rd}
+        merged = _reported_result(base_res, rep[acct])
+        merged["good_ts"] = latest_at
+        merged["reading"]["as_of"] = latest_at
+        out.append(merged)
+    return out
 
 
 def _hold_window_changed(seen, w, now):
@@ -12088,7 +12329,7 @@ def _decision_view(t, snap, now):
     poll results with the reported readings merged in (_reported_snap) and
     the holds applied (_hold_snap), and the standings from them."""
     roster = _account_roster(t, snap)
-    snap = _reported_snap(t, snap)
+    snap = _reported_snap(t, snap, roster=roster)
     by_name = {r["name"]: r for r in snap}
     standings = {a: _account_standing(t, a, by_name.get(a), pv, now) for a, pv in roster.items()}
     snap, held = _hold_snap(t, snap, standings, now)
@@ -12108,6 +12349,7 @@ def _prune_reports(t, snap, now):
     the until a hold learns from a reading; end each limit's hold at its
     until or the owner's re-check (_limit_ended). Caller holds _plock."""
     by_name = {r["name"]: r for r in snap}
+    roster = _account_roster(t, snap)
     # The floor of each money report on a pot no poll reads, taken before
     # _reports_lock: it reads the ledger and the re-checks under their locks.
     with t.reports_lock:
@@ -12125,7 +12367,8 @@ def _prune_reports(t, snap, now):
     with t.reports_lock:
         for acct in list(t.reported):
             res = by_name.get(acct) or {}
-            good = res.get("good_ts") if res.get("reading") else None
+            is_report_only = bool((PROVIDERS.get(roster.get(acct)) or {}).get("report_only"))
+            good = 0.0 if is_report_only else (res.get("good_ts") if res.get("reading") else None)
             rep = t.reported[acct]
             for node in (rep.get("windows") or {}).values():
                 for field in [f for f, v in node.items() if good is None or v["at"] <= good]:
@@ -12144,7 +12387,7 @@ def _prune_reports(t, snap, now):
         holds = dict(t.holds)
         limits = dict(t.limit_holds)
     roster = _account_roster(t, snap)
-    merged = {r["name"]: r for r in _reported_snap(t, snap)}
+    merged = {r["name"]: r for r in _reported_snap(t, snap, roster=roster)}
     standings, ended = {}, []
 
     def standing(acct):
@@ -12734,9 +12977,9 @@ def probe_run_problem(run, roster, now):
         return "account and model must be strings"
     if not _PROBE_MODEL_RE.match(run["model"]):
         return "model must be a model id: lowercase letters, digits, dots and hyphens, at most 64"
-    if roster is not None and roster.get(run["account"]) != "anthropic":
-        return "account must be one of this tenant's Anthropic accounts"
-    if roster is not None and _sizing_lane_cfg(run["model"])["lane"] == "default":
+    if roster is not None and run["account"] not in roster:
+        return "account must be one of this tenant's accounts"
+    if roster is not None and roster[run["account"]] == "anthropic" and _sizing_lane_cfg(run["model"])["lane"] == "default":
         return "model must be one a lane matches"
     if run["effort"] not in _PROBE_EFFORTS:
         return f"effort must be one of {', '.join(_PROBE_EFFORTS)}"
@@ -12814,7 +13057,11 @@ def probes_post(t, runs, now):
         why = probe_run_problem(run, roster, now)
         if why:
             return 400, {"error": f"runs[{i}]: {why}"}
-    lines = [dict(run, lane=_sizing_lane_cfg(run["model"])["lane"], received=round(now, 3)) for run in runs]
+    lines = [dict(run,
+                  lane=(_sizing_lane_cfg(run["model"])["lane"]
+                        if roster.get(run["account"]) == "anthropic" else run["model"]),
+                  received=round(now, 3))
+             for run in runs]
     with t.probes_lock:
         try:
             _append_lines(t.probes_file, [json.dumps(ln, separators=(",", ":")).encode() + b"\n"
@@ -14632,7 +14879,8 @@ def _classes_line(t):
     (gpt/gpt-5.6-sol>kimi/kimi-k3>opus<=60)."""
     return f"{t.id}: classes: " + (", ".join(
         f"{c['class']}(window={c['context_window']}, "
-        + ">".join((m["lane"] if m["kind"] == "anthropic" else f"{m['provider']}/{m['model']}")
+        + ">".join((m["lane"] if m["kind"] == "anthropic"
+                    else (_member_id(m) if m["kind"] == "harness" else f"{m['provider']}/{m['model']}"))
                    + ("" if m.get("reserve_ceiling") is None else f"<={m['reserve_ceiling']:.0f}")
                    for m in c["members"]) + ")"
         for c in t.classes) or "none configured")

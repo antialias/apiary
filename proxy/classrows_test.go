@@ -565,3 +565,34 @@ func TestClassShapedRefusalDistinguishesItsThreeCases(t *testing.T) {
 		t.Fatalf("unknown-class refusal changed shape: %q", reason)
 	}
 }
+
+// C18 compatibility gate: a C17 proxy reading a C18 /preferred carrying a
+// request_kind="task" class must hide it from the chat picker and never
+// advertise it in /v1/models or /_switch/classes.
+func TestC17ProxyHidesC18TaskClass(t *testing.T) {
+	rows := deriveClassRows(map[string]classPref{
+		"frontier": {Display: "Frontier", ContextWindow: 200000},
+		"task": {
+			Display:     "Task: any harness",
+			RequestKind: "task",
+			Order:       "priority",
+			Members: []classMemberPref{
+				{Priority: 1, Kind: "harness"},
+			},
+		},
+	}, nil, nil)
+	byName := map[string]registryEntry{}
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	if _, ok := byName["frontier"]; !ok || byName["frontier"].pickerHidden {
+		t.Fatalf("frontier must remain visible in chat picker: %+v", byName["frontier"])
+	}
+	tk, ok := byName["task"]
+	if !ok {
+		t.Fatalf("expected hidden task row, got %+v", rows)
+	}
+	if !tk.pickerHidden || tk.Modality != "task" {
+		t.Fatalf("task row must be pickerHidden with Modality=task, got %+v", tk)
+	}
+}

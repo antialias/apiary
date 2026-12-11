@@ -20198,6 +20198,38 @@ class TestProbesEndpoint(HTTPBase):
                           ("claude_probe_run_seconds", "histogram"), ("claude_probe_tokens_total", "counter")):
             self.assertIn(f"# TYPE {fam} {kind}", text)
 
+    def test_non_anthropic_account_and_model_lane(self):
+        """Non-Anthropic accounts in the roster (e.g. Google API or future
+        Antigravity accounts) may post judgement probe runs; their stored lane
+        is the model id itself, reloaded cleanly at boot and returned on
+        /probes/results, while Anthropic accounts still require a matching lane."""
+        g = read({"name": "google-a", "kind": "provider", "provider": "google", "ok": 1,
+                  "ts": time.time(), "good_ts": time.time(), "raw": {}})
+        reset(acct(ACCT_A, 30), g)
+        ex.compute_preferred(T)
+        run = self.run_(account="google-a", model="gemini-4-hydrogen", effort="high")
+        code, out = self.post({"runs": [run]})
+        self.assertEqual((code, out["accepted"]), (200, 1))
+        self.assertEqual([(s["account"], s["lane"]) for s in out["standing"]],
+                         [("google-a", "gemini-4-hydrogen")])
+        stored = self.lines()
+        self.assertEqual(stored[0]["lane"], "gemini-4-hydrogen")
+        # Reload at boot keeps the non-Anthropic lane intact.
+        with T.probes_lock:
+            T.probes = ex._probes_fresh()
+        ex._probes_load(T)
+        pr = ex._probes_payload(T, time.time())
+        self.assertIn("gemini-4-hydrogen", pr["lanes"])
+        self.assertEqual(pr["unreadable_lines"], 0)
+        # GET /probes/results carries the non-Anthropic account & lane.
+        res = ex.probes_results_payload(T, 1, time.time())
+        self.assertEqual([(h["account"], h["lane"], h["good"]) for h in res["hours"]],
+                         [("google-a", "gemini-4-hydrogen", 1)])
+        # Anthropic accounts still refuse unmapped models.
+        code, err = self.post({"runs": [self.run_(account=ACCT_A, model="gemini-4-hydrogen")]})
+        self.assertEqual(code, 400)
+        self.assertIn("model must be one a lane matches", err["error"])
+
 
 
 class TestProbesResults(HTTPBase):
@@ -20708,6 +20740,128 @@ class TestGoogleChatDriver(unittest.TestCase):
         ex.compute_preferred(T)
         self.assertEqual(route_check("gemini/google/gemini-4-neon", "g-one")["check"], "no")
         self.assertEqual(route_check("gemini/google/gemini-4-neon", "g-two")["check"], "paid")
+
+
+class TestTaskClasses(unittest.TestCase):
+    """C18: request_kind: 'task' classes with kind: 'harness' members."""
+
+    def _chat_cls(self, name="capable"):
+        return {
+            "class": name,
+            "display": name.title(),
+            "members": [{
+                "priority": 1,
+                "kind": "anthropic",
+                "lane": "opus",
+                "model": "claude-opus-5-5",
+                "context_window": 200000,
+            }],
+        }
+
+    def _task_cls(self, members=None, **extra):
+        cls = {
+            "class": "task",
+            "display": "Task: any harness",
+            "request_kind": "task",
+            "order": "priority",
+            "members": members if members is not None else [
+                {"priority": 1, "kind": "harness", "harness": "codex",
+                 "account": "gpt", "model": "gpt-6.1-sol",
+                 "mode": "skip-permissions", "effort": True},
+                {"priority": 2, "kind": "harness", "harness": "claude-code",
+                 "class": "capable", "model": None,
+                 "mode": "skip-permissions", "effort": True},
+            ],
+        }
+        cls.update(extra)
+        return cls
+
+    def test_validation_and_normalization(self):
+        reset(acct(ACCT_A, 30), gpt_result(30))
+        doc = [self._chat_cls("capable"), self._task_cls()]
+        self.assertEqual(ex._validate_classes_doc(T, doc), [])
+        norm = ex._normalize_classes(doc, lan=True)
+        task = next(c for c in norm if c["class"] == "task")
+        self.assertEqual(task["request_kind"], "task")
+        self.assertEqual(task["order"], "priority")
+        self.assertIsNone(task["context_window"])
+        self.assertIsNone(task["floor_member"])
+        self.assertEqual([ex._member_id(m) for m in task["members"]], [
+            "harness:codex:gpt/gpt-6.1-sol",
+            "harness:claude-code:class:capable",
+        ])
+
+        # Refusals: funding order, chat keys, bad mode, missing chat class,
+        # claude-code with account, codex with class, harness inside chat class.
+        bad_cases = [
+            ([self._chat_cls(), self._task_cls(order="funding")], "order 'priority'"),
+            ([self._chat_cls(), self._task_cls(members=[{
+                "priority": 1, "kind": "harness", "harness": "codex", "account": "gpt",
+                "model": None, "mode": "yolo", "effort": True}])], "mode must be one of"),
+            ([self._chat_cls(), self._task_cls(members=[{
+                "priority": 1, "kind": "harness", "harness": "codex", "account": "gpt",
+                "model": None, "mode": "default", "effort": True, "context_window": 200000}])],
+             "context_window"),
+            ([self._chat_cls(), self._task_cls(members=[{
+                "priority": 1, "kind": "harness", "harness": "claude-code", "account": "gpt",
+                "model": None, "mode": "default", "effort": True}])], "declare 'class'"),
+            ([self._chat_cls(), self._task_cls(members=[{
+                "priority": 1, "kind": "harness", "harness": "codex", "class": "capable",
+                "model": None, "mode": "default", "effort": True}])], "declare 'account'"),
+            ([self._chat_cls(), self._task_cls(members=[{
+                "priority": 1, "kind": "harness", "harness": "claude-code", "class": "missing",
+                "model": None, "mode": "default", "effort": True}])], "must name a chat class"),
+            ([{
+                "class": "badchat", "display": "Bad",
+                "members": [{"priority": 1, "kind": "harness", "harness": "codex",
+                             "account": "gpt", "model": None, "mode": "default", "effort": True}],
+            }], "valid on harness members"),
+        ]
+        for bad_doc, needle in bad_cases:
+            with self.subTest(needle=needle):
+                errs = ex._validate_classes_doc(T, bad_doc)
+                self.assertTrue(any(needle in e for e in errs), f"want {needle!r} in {errs}")
+
+    def test_verdicts_pointer_and_preferred_payload(self):
+        doc = [self._chat_cls("capable"), self._task_cls()]
+        classes_reset(opus_acct(25, resets=True), gpt_result(40), cfg=doc)
+        ex.compute_preferred(T)
+        pref = ex._preferred_payload(T)
+        tc = pref["classes"]["task"]
+        self.assertEqual(tc["request_kind"], "task")
+        self.assertEqual(tc["order"], "priority")
+        self.assertEqual(tc["pointer"], "harness:codex:gpt/gpt-6.1-sol")
+        m0, m1 = tc["members"]
+        self.assertEqual((m0["kind"], m0["harness"], m0["account"], m0["mode"], m0["effort"]),
+                         ("harness", "codex", "gpt", "skip-permissions", True))
+        self.assertEqual(m0["check"]["check"], "included")
+        self.assertEqual((m1["kind"], m1["harness"], m1["class"], m1["mode"], m1["effort"]),
+                         ("harness", "claude-code", "capable", "skip-permissions", True))
+        self.assertEqual(m1["check"]["check"], "included")
+        self.assertTrue(m1["usable"])
+        # Routes carry harness metadata too.
+        rt0 = pref["routes"]["task/harness:codex:gpt/gpt-6.1-sol"]
+        self.assertEqual((rt0["harness"], rt0["account"], rt0["model"], rt0["mode"], rt0["effort"]),
+                         ("codex", "gpt", "gpt-6.1-sol", "skip-permissions", True))
+        rt1 = pref["routes"]["task/harness:claude-code:class:capable"]
+        self.assertEqual((rt1["harness"], rt1["target_class"], rt1["check"]["check"]),
+                         ("claude-code", "capable", "included"))
+        # When gpt is spent, pointer walks to priority 2 (claude-code on capable).
+        classes_reset(opus_acct(25, resets=True), gpt_result(100), cfg=doc)
+        ex.compute_preferred(T)
+        pref2 = ex._preferred_payload(T)
+        self.assertEqual(pref2["classes"]["task"]["pointer"], "harness:claude-code:class:capable")
+        # Consumers: claude-code and task shapes claim class:task cleanly without warnings.
+        view = ex._consumers_view(
+            [{"id": "coding-harness", "display": "Coding", "request_shape": "claude-code",
+              "members": ["class:capable", "class:task"]}],
+            T.classes)
+        self.assertEqual(view[0]["warnings"], [])
+        # Starter drops harness members; catalog skips them.
+        starter, dropped = ex._starter([dict(self._task_cls(), onboarding=True)], {"task"})
+        self.assertEqual(starter["classes"], [])
+        self.assertTrue(any(d["why"] == "not_connectable" for d in dropped))
+        self.assertEqual(ex._catalog()["models"], {})
 
 
 if __name__ == "__main__":
