@@ -154,6 +154,9 @@ func wireNamesAccount(provider string) bool {
 	case bearerWire, googleWire:
 		return true
 	}
+	if na, ok := p.wire.(interface{ namesAccount() bool }); ok {
+		return na.namesAccount()
+	}
 	return false
 }
 

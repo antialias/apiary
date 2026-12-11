@@ -30,8 +30,8 @@ type harnessEntry struct {
 }
 
 // harnessRegistry lists every id recognizeHarness can return, in the order the
-// console shows them. codex, antigravity and cursor are recognised by nothing
-// yet: none of them reaches the proxy in a form it accepts.
+// console shows them. codex and cursor are recognised by nothing yet: neither
+// reaches the proxy with a distinct user agent today.
 var harnessRegistry = []harnessEntry{
 	{harnessClaudeCode, "Claude Code"},
 	{harnessCodex, "Codex"},
@@ -46,6 +46,7 @@ var harnessRegistry = []harnessEntry{
 
 // harnessUAPrefixes are the harnesses known by their own user agent.
 var harnessUAPrefixes = []struct{ prefix, id string }{
+	{"antigravity/", harnessAntigravity},
 	{"QwenCode/", harnessQwenCode},
 	{"deepseek-harness/", harnessDeepSeek},
 	{"kimi-code-cli/", harnessKimiCode},

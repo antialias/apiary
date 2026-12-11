@@ -266,13 +266,13 @@ func TestNormalizeChatRequestRefusals(t *testing.T) {
 		{"former named provider id", `{"model":"claude-kimi-k3","messages":` + msgs + `}`, 404, "model_not_found", ""},
 		{"anthropic model id", `{"model":"claude-fable-5","messages":` + msgs + `}`, 404, "model_not_found", ""},
 		{"garbage model", `{"model":"gpt-4o","messages":` + msgs + `}`, 404, "model_not_found", ""},
-		{"stream", `{"model":"frontier","stream":true,"messages":` + msgs + `}`, 400, "unsupported_value", ""},
+		{"stream non-bool", `{"model":"frontier","stream":"yes","messages":` + msgs + `}`, 400, "unsupported_value", ""},
 		{"n>1", `{"model":"frontier","n":2,"messages":` + msgs + `}`, 400, "unsupported_value", ""},
-		{"client tools", `{"model":"frontier","tools":[{"type":"function"}],"messages":` + msgs + `}`, 400, "unsupported_value", ""},
-		{"tool_choice", `{"model":"frontier","tool_choice":"auto","messages":` + msgs + `}`, 400, "unsupported_value", ""},
+		{"nameless tool", `{"model":"frontier","tools":[{"type":"function"}],"messages":` + msgs + `}`, 400, "unsupported_value", ""},
+		{"tool_choice without tools", `{"model":"frontier","tool_choice":"auto","messages":` + msgs + `}`, 400, "unsupported_value", ""},
 		{"no messages", `{"model":"frontier"}`, 400, "invalid_messages", ""},
 		{"only system", `{"model":"frontier","messages":[{"role":"system","content":"x"}]}`, 400, "invalid_messages", ""},
-		{"tool role", `{"model":"frontier","messages":[{"role":"tool","content":"x"}]}`, 400, "unsupported_value", ""},
+		{"tool role without tool_call_id", `{"model":"frontier","messages":[{"role":"tool","content":"x"}]}`, 400, "invalid_messages", ""},
 		{"unknown role", `{"model":"frontier","messages":[{"role":"wizard","content":"x"}]}`, 400, "unsupported_value", ""},
 		{"image content", `{"model":"frontier","messages":[{"role":"user","content":[{"type":"image_url"}]}]}`, 400, "unsupported_content", ""},
 		{"image in system", `{"model":"frontier","messages":[{"role":"system","content":` + img + `},{"role":"user","content":"hi"}]}`,
@@ -545,4 +545,105 @@ func TestRenderChatResponseMapping(t *testing.T) {
 			t.Errorf("usage = %+v, want 140/20/160", m.Usage)
 		}
 	})
+}
+
+func TestOpenAIWireToolsEffortAndStreaming(t *testing.T) {
+	withWireClassRows(t)
+	reqBody := `{
+		"model": "frontier",
+		"stream": true,
+		"stream_options": {"include_usage": true},
+		"reasoning_effort": "low",
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "read_file",
+				"description": "Read a file",
+				"parameters": {"type":"object","properties":{"Path":{"type":"string"}},"required":["Path"]}
+			}
+		}],
+		"tool_choice": "auto",
+		"messages": [
+			{"role": "system", "content": "Be concise."},
+			{"role": "user", "content": "Read a.txt"},
+			{"role": "assistant", "content": null, "tool_calls": [
+				{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"Path\":\"a.txt\"}"}}
+			]},
+			{"role": "tool", "tool_call_id": "call_1", "content": "hello world"},
+			{"role": "user", "content": "<SYSTEM_MESSAGE>hook</SYSTEM_MESSAGE>"}
+		]
+	}`
+	norm, werr := normalizeChatRequest(lan, []byte(reqBody))
+	if werr != nil {
+		t.Fatalf("normalize failed: %+v", werr)
+	}
+	if !norm.stream || !norm.includeUsage {
+		t.Fatalf("expected stream=true includeUsage=true, got %+v", norm)
+	}
+	var ab struct {
+		Stream       bool `json:"stream"`
+		OutputConfig struct {
+			Effort string `json:"effort"`
+		} `json:"output_config"`
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+		ToolChoice struct {
+			Type string `json:"type"`
+		} `json:"tool_choice"`
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(norm.anthropicBody, &ab); err != nil {
+		t.Fatal(err)
+	}
+	if !ab.Stream || ab.OutputConfig.Effort != "low" || len(ab.Tools) != 1 || ab.Tools[0].Name != "read_file" || ab.ToolChoice.Type != "auto" {
+		t.Fatalf("unexpected normalized body: %+v", ab)
+	}
+	// Strict alternation: user -> assistant(tool_use) -> user(tool_result + hook text merged).
+	if len(ab.Messages) != 3 || ab.Messages[1].Role != "assistant" || ab.Messages[2].Role != "user" {
+		t.Fatalf("messages alternation = %+v", ab.Messages)
+	}
+	var mergedUser []map[string]any
+	if err := json.Unmarshal(ab.Messages[2].Content, &mergedUser); err != nil || len(mergedUser) != 2 ||
+		mergedUser[0]["type"] != "tool_result" || mergedUser[1]["type"] != "text" {
+		t.Fatalf("expected tool_result followed by merged user text, got %s", ab.Messages[2].Content)
+	}
+
+	// Verify streaming SSE translation of tool_use + usage overlay (Codex-style 0 at start, real counts at delta).
+	rec := httptest.NewRecorder()
+	sw := newOpenAIStreamWriter(rec, norm)
+	sw.Header().Set("Content-Type", "text/event-stream")
+	sw.WriteHeader(http.StatusOK)
+	frames := []string{
+		`data: {"type":"message_start","message":{"id":"msg_s1","usage":{"input_tokens":0,"output_tokens":0}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_9","name":"read_file","input":{}}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"Path\":"}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"b.txt\"}"}}`,
+		`data: {"type":"content_block_stop","index":0}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":50,"cache_read_input_tokens":10,"output_tokens":12}}`,
+		`data: {"type":"message_stop"}`,
+	}
+	for _, f := range frames {
+		_, _ = sw.Write([]byte(f + "\n\n"))
+	}
+	sw.finish()
+	out := rec.Body.String()
+	for _, want := range []string{
+		`"id":"chatcmpl-msg_s1"`,
+		`"name":"read_file"`,
+		`"id":"call_9"`,
+		`"finish_reason":"tool_calls"`,
+		`"prompt_tokens":60`,
+		`"completion_tokens":12`,
+		`"total_tokens":72`,
+		`data: [DONE]`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("SSE output missing %s:\n%s", want, out)
+		}
+	}
 }

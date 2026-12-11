@@ -2351,14 +2351,26 @@ func buildHandlers() (gated, core http.Handler) {
 	// strictly better than the old zero-provider fallthrough, which lane-
 	// classified with model="" and forwarded with an injected account bearer.
 	mux.HandleFunc("GET /v1/models", modelsHandler)
+	mux.HandleFunc("GET "+hpAgyModelsPath, func(w http.ResponseWriter, r *http.Request) {
+		agyModelsHandlerFor(w, r, lanTenant())
+	})
 	core = requestHandler(proxy)
-	// #96 OpenAI inbound wire: POST /v1/chat/completions is normalized to an
+	// #96 OpenAI inbound wire: POST /v1/chat/completions (and the Antigravity
+	// Enterprise Gateway mount at /agy/v1/chat/completions) is normalized to an
 	// Anthropic-shaped request and re-dispatched through the SAME core chain
 	// under a context marker — never a parallel routing path. Any other method
 	// on the path falls through to "/" and dies at allowedV1Path like any
 	// unknown /v1 path. clientGate stays in front of both.
-	mux.Handle("POST /v1/chat/completions", openaiWireHandler(core))
-	mux.Handle("/", core)
+	oaWire := openaiWireHandler(core)
+	mux.Handle("POST "+hpChatPath, oaWire)
+	mux.Handle("POST "+hpAgyChatPath, oaWire)
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, hpAgyTelemetryPrefix) {
+			agyTelemetryHandler(w, r)
+			return
+		}
+		core.ServeHTTP(w, r)
+	}))
 	return clientGate(clientSecret, mux), core
 }
 

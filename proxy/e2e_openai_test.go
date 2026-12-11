@@ -391,19 +391,42 @@ func TestE2EOpenAIWireInjectUnreachable(t *testing.T) {
 	}
 }
 
-// C6: streaming is refused at the door; nothing reaches any upstream.
-func TestE2EOpenAIWireStreamRefused(t *testing.T) {
+// C6: streaming SSE flows end-to-end through the class chain and emits
+// OpenAI chat.completion.chunk frames + [DONE].
+func TestE2EOpenAIWireStreaming(t *testing.T) {
 	h, done := newE2EClass(t)
 	defer done()
 	resetWireBuckets()
+	h.bindTo.Store("kimi/kimi-k3")
+	h.kimiSSE.Store("event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_sse","usage":{"input_tokens":100,"cache_read_input_tokens":0,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"streamed ok"}}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}` + "\n\n" +
+		"event: message_stop\n" +
+		`data: {"type":"message_stop"}` + "\n\n")
+	defer h.kimiSSE.Store("")
+
 	resp := wirePost(t, h.e2eEnv,
-		`{"model":"frontier","stream":true,"messages":[{"role":"user","content":"hi"}]}`, "")
+		`{"model":"frontier","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`, "wire-c6")
 	body := wireBody(t, resp)
-	if resp.StatusCode != 400 || !bytes.Contains(body, []byte("unsupported_value")) {
-		t.Errorf("status = %d, body: %s (want 400 unsupported_value)", resp.StatusCode, body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, body: %s", resp.StatusCode, body)
 	}
-	h.noHostedHit(t)
-	h.e2eEnv.noUpstream(t)
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Errorf("Content-Type = %q, want text/event-stream", ct)
+	}
+	s := string(body)
+	for _, want := range []string{`"streamed ok"`, `"finish_reason":"stop"`, `"completion_tokens":4`, `data: [DONE]`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("stream output missing %s:\n%s", want, s)
+		}
+	}
+	h.hostedHit(t)
+	h.noAnthropicLeak(t)
 }
 
 // C7: the per-class token bucket refuses over-limit requests with an

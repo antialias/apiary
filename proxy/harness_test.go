@@ -39,6 +39,8 @@ func TestRecognizeHarness(t *testing.T) {
 		// The agent gateway's constant session id (e2e_codex_live_test.go's request).
 		{"agent-gw", "", "agent-gw", `{"model":"claude-frontier","max_tokens":64,"system":"You are a helpful assistant.","messages":[{"role":"user","content":"Turn 1"}]}`, harnessUnrecognised},
 		{"agent gateway with a claude-cli ua", "claude-cli/2.1.287", "agent-gw", plain, harnessUnrecognised},
+		{"antigravity cli gateway", "antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=gateway)", "", plain, harnessAntigravity},
+		{"antigravity app gateway", "antigravity/2.15.0 (aidev_client; auth_method=gateway)", "", plain, harnessAntigravity},
 		{"qwen code", "QwenCode/0.4.1 (darwin; arm64)", "", plain, harnessQwenCode},
 		{"deepseek harness", "deepseek-harness/0.3.0", "", plain, harnessDeepSeek},
 		{"kimi code", "kimi-code-cli/1.2.0", "", plain, harnessKimiCode},

@@ -35,16 +35,19 @@ func wireFromContext(ctx context.Context) string {
 	return s
 }
 
-// wireDeadline bounds a wire request end to end: OpenAI SDK clients default to
-// short timeouts and retry aggressively; a proxy-side cap keeps an upstream
-// stall from pinning goroutines behind a client that already gave up.
-var wireDeadline = 100 * time.Second
-
-// D6: per-class token bucket. The numbers are blast-radius insurance for the
-// shared subscription upstreams, not capacity planning.
+// wireDeadline bounds a non-streaming wire request end to end; streaming
+// requests (e.g. interactive coding harnesses like `agy`) use wireStreamDeadline
+// so long reasoning and multi-file generations are not cut off mid-stream.
 var (
-	wireRPM   = 10.0 // sustained requests/minute per class; <=0 disables the limiter
-	wireBurst = 20.0 // bucket depth
+	wireDeadline       = 100 * time.Second
+	wireStreamDeadline = 15 * time.Minute
+)
+
+// D6: per-class token bucket. Sized for interactive coding-harness tool loops
+// (e.g. `agy` via Enterprise Gateway) while still bounding runaway loops.
+var (
+	wireRPM   = 60.0 // sustained requests/minute per class; <=0 disables the limiter
+	wireBurst = 60.0 // bucket depth
 
 	wireNow = time.Now // test hook; the buckets are per tenant (tenant.wireMu, tenant.wireBuckets)
 )
@@ -154,6 +157,8 @@ type wireNorm struct {
 	requestedModel string // echoed back verbatim in the response
 	class          *registryEntry
 	syntheticTool  string // non-empty: structured output rides this forced tool_use
+	stream         bool
+	includeUsage   bool
 }
 
 var wireToolNameRe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
@@ -459,11 +464,21 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 			"model " + model + " does not exist or is not a workload class (this endpoint routes workload classes only)"}
 	}
 
+	var stream bool
 	if raw, has := present(top, "stream"); has {
-		var b bool
-		if json.Unmarshal(raw, &b) == nil && b {
-			return bad("unsupported_value", "stream is not supported on this endpoint")
+		if json.Unmarshal(raw, &stream) != nil {
+			return bad("unsupported_value", "stream must be a boolean")
 		}
+	}
+	var includeUsage bool
+	if raw, has := present(top, "stream_options"); has {
+		var so struct {
+			IncludeUsage bool `json:"include_usage"`
+		}
+		if json.Unmarshal(raw, &so) != nil {
+			return bad("unsupported_value", "stream_options must be an object")
+		}
+		includeUsage = so.IncludeUsage
 	}
 	if raw, has := present(top, "n"); has {
 		var n float64
@@ -471,11 +486,67 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 			return bad("unsupported_value", "n must be 1")
 		}
 	}
-	if _, has := present(top, "tools"); has {
-		return bad("unsupported_value", "client tools are not supported; use response_format json_schema for structured output")
+
+	var anthTools []map[string]any
+	if rawTools, has := present(top, "tools"); has {
+		var oaTools []struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name        string          `json:"name"`
+				Description string          `json:"description"`
+				Parameters  json.RawMessage `json:"parameters"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(rawTools, &oaTools) != nil {
+			return bad("unsupported_value", "tools must be an array of function tool definitions")
+		}
+		for idx, t := range oaTools {
+			if (t.Type != "" && t.Type != "function") || strings.TrimSpace(t.Function.Name) == "" {
+				return bad("unsupported_value", fmt.Sprintf("tools[%d]: only function tools with a non-empty name are supported", idx))
+			}
+			schema := t.Function.Parameters
+			var schemaCheck map[string]any
+			if len(schema) == 0 || string(schema) == "null" || json.Unmarshal(schema, &schemaCheck) != nil {
+				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			at := map[string]any{
+				"name":         t.Function.Name,
+				"input_schema": schema,
+			}
+			if t.Function.Description != "" {
+				at["description"] = t.Function.Description
+			}
+			anthTools = append(anthTools, at)
+		}
 	}
-	if _, has := present(top, "tool_choice"); has {
-		return bad("unsupported_value", "tool_choice is not supported; use response_format json_schema for structured output")
+
+	var anthToolChoice map[string]any
+	var disableTools bool
+	if rawTC, has := present(top, "tool_choice"); has {
+		var tcStr string
+		if json.Unmarshal(rawTC, &tcStr) == nil {
+			switch tcStr {
+			case "auto":
+				anthToolChoice = map[string]any{"type": "auto"}
+			case "required":
+				anthToolChoice = map[string]any{"type": "any"}
+			case "none":
+				disableTools = true
+			default:
+				return bad("unsupported_value", fmt.Sprintf("unsupported tool_choice %q", tcStr))
+			}
+		} else {
+			var tcObj struct {
+				Type     string `json:"type"`
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			}
+			if json.Unmarshal(rawTC, &tcObj) != nil || tcObj.Type != "function" || strings.TrimSpace(tcObj.Function.Name) == "" {
+				return bad("unsupported_value", "tool_choice must be 'auto', 'none', 'required', or {type:'function',function:{name}}")
+			}
+			anthToolChoice = map[string]any{"type": "tool", "name": tcObj.Function.Name}
+		}
 	}
 
 	rawMsgs, has := present(top, "messages")
@@ -483,21 +554,30 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 		return bad("invalid_messages", "messages is required")
 	}
 	var msgs []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role       string          `json:"role"`
+		Content    json.RawMessage `json:"content"`
+		ToolCalls  json.RawMessage `json:"tool_calls"`
+		ToolCallID string          `json:"tool_call_id"`
 	}
 	if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
 		return bad("invalid_messages", "messages must be an array of {role, content}")
 	}
 	// Content is `any`: a plain string for text-only turns (the historical
-	// shape, kept byte-for-byte) or a block array once a user turn carries an
-	// image.
+	// shape, kept byte-for-byte) or a block array once a turn carries an
+	// image, tool_use, or tool_result.
 	type anthMsg struct {
 		Role    string `json:"role"`
 		Content any    `json:"content"`
 	}
 	var systemParts []string
 	var out []anthMsg
+	appendMsg := func(role string, content any) {
+		if len(out) > 0 && out[len(out)-1].Role == role {
+			out[len(out)-1].Content = mergeContent(out[len(out)-1].Content, content)
+		} else {
+			out = append(out, anthMsg{Role: role, Content: content})
+		}
+	}
 	for i, m := range msgs {
 		switch m.Role {
 		case "system", "developer":
@@ -506,32 +586,77 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 				return bad("unsupported_content", oaContentRefusal(i, m.Content))
 			}
 			systemParts = append(systemParts, text)
-		case "user", "assistant":
-			var content any
-			if m.Role == "user" {
-				blocks, ok := oaContentBlocks(m.Content)
-				if !ok {
-					return bad("unsupported_content", oaContentRefusal(i, m.Content))
-				}
-				content = collapseTextBlocks(blocks)
-			} else {
-				// An assistant turn is model output; images there are a client
-				// mistake, and dropping them silently would rewrite history.
-				text, ok := oaContentText(m.Content)
-				if !ok {
-					return bad("unsupported_content", oaContentRefusal(i, m.Content))
-				}
-				content = text
+		case "user":
+			blocks, ok := oaContentBlocks(m.Content)
+			if !ok {
+				return bad("unsupported_content", oaContentRefusal(i, m.Content))
 			}
-			// Merge consecutive same-role turns: Anthropic requires strict
-			// alternation and some upstreams (kimi) 400 without it.
-			if len(out) > 0 && out[len(out)-1].Role == m.Role {
-				out[len(out)-1].Content = mergeContent(out[len(out)-1].Content, content)
-			} else {
-				out = append(out, anthMsg{Role: m.Role, Content: content})
+			appendMsg("user", collapseTextBlocks(blocks))
+		case "assistant":
+			// An assistant turn is model output; images there are a client
+			// mistake, and dropping them silently would rewrite history.
+			text, ok := oaContentText(m.Content)
+			if !ok {
+				return bad("unsupported_content", oaContentRefusal(i, m.Content))
 			}
+			if len(m.ToolCalls) > 0 && string(m.ToolCalls) != "null" {
+				var tcs []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				}
+				if json.Unmarshal(m.ToolCalls, &tcs) != nil {
+					return bad("invalid_messages", fmt.Sprintf("messages[%d]: tool_calls must be an array", i))
+				}
+				if len(tcs) > 0 {
+					var blocks []map[string]any
+					if strings.TrimSpace(text) != "" {
+						blocks = append(blocks, map[string]any{"type": "text", "text": text})
+					}
+					for j, tc := range tcs {
+						if strings.TrimSpace(tc.Function.Name) == "" {
+							return bad("invalid_messages", fmt.Sprintf("messages[%d].tool_calls[%d]: function.name is required", i, j))
+						}
+						callID := strings.TrimSpace(tc.ID)
+						if callID == "" {
+							callID = fmt.Sprintf("call_%d_%d", i, j)
+						}
+						inputObj := map[string]any{}
+						if args := strings.TrimSpace(tc.Function.Arguments); args != "" {
+							if json.Unmarshal([]byte(args), &inputObj) != nil || inputObj == nil {
+								inputObj = map[string]any{"_raw": tc.Function.Arguments}
+							}
+						}
+						blocks = append(blocks, map[string]any{
+							"type":  "tool_use",
+							"id":    callID,
+							"name":  tc.Function.Name,
+							"input": inputObj,
+						})
+					}
+					appendMsg("assistant", blocks)
+					continue
+				}
+			}
+			appendMsg("assistant", text)
 		case "tool":
-			return bad("unsupported_value", fmt.Sprintf("messages[%d]: tool messages are not supported", i))
+			callID := strings.TrimSpace(m.ToolCallID)
+			if callID == "" {
+				return bad("invalid_messages", fmt.Sprintf("messages[%d]: tool message requires tool_call_id", i))
+			}
+			blocks, ok := oaContentBlocks(m.Content)
+			if !ok {
+				return bad("unsupported_content", oaContentRefusal(i, m.Content))
+			}
+			tr := map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": callID,
+				"content":     collapseTextBlocks(blocks),
+			}
+			appendMsg("user", []map[string]any{tr})
 		default:
 			return bad("unsupported_value", fmt.Sprintf("messages[%d]: unsupported role %q", i, m.Role))
 		}
@@ -556,6 +681,17 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 		"model":      ce.renderedID(), // the id the core chain's class match speaks
 		"max_tokens": maxTokens,
 		"messages":   out,
+	}
+	if stream {
+		ab["stream"] = true
+	}
+	if !disableTools && len(anthTools) > 0 {
+		ab["tools"] = anthTools
+		if anthToolChoice != nil {
+			ab["tool_choice"] = anthToolChoice
+		}
+	} else if anthToolChoice != nil && !disableTools {
+		return bad("unsupported_value", "tool_choice requires tools")
 	}
 	if len(systemParts) > 0 {
 		ab["system"] = strings.Join(systemParts, "\n\n")
@@ -608,6 +744,9 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 		switch rf.Type {
 		case "", "text":
 		case "json_schema":
+			if len(anthTools) > 0 {
+				return bad("unsupported_value", "tools cannot be combined with response_format json_schema")
+			}
 			if len(rf.JSONSchema.Schema) == 0 {
 				return bad("unsupported_value", "response_format.json_schema.schema is required")
 			}
@@ -632,11 +771,35 @@ func normalizeChatRequest(tn *tenant, body []byte) (*wireNorm, *wireError) {
 		}
 	}
 
+	if raw, has := present(top, "reasoning_effort"); has && syntheticTool == "" {
+		var eff string
+		if json.Unmarshal(raw, &eff) != nil {
+			return bad("unsupported_value", "reasoning_effort must be a string")
+		}
+		eff = strings.ToLower(strings.TrimSpace(eff))
+		switch eff {
+		case "":
+		case "none":
+			ab["thinking"] = map[string]any{"type": "disabled"}
+		case "minimal", "low", "medium", "high", "xhigh", "max":
+			ab["output_config"] = map[string]any{"effort": eff}
+		default:
+			return bad("unsupported_value", fmt.Sprintf("unsupported reasoning_effort %q", eff))
+		}
+	}
+
 	nb, err := json.Marshal(ab)
 	if err != nil {
 		return bad("invalid_json", "request could not be normalized")
 	}
-	return &wireNorm{anthropicBody: nb, requestedModel: model, class: ce, syntheticTool: syntheticTool}, nil
+	return &wireNorm{
+		anthropicBody:  nb,
+		requestedModel: model,
+		class:          ce,
+		syntheticTool:  syntheticTool,
+		stream:         stream,
+		includeUsage:   includeUsage,
+	}, nil
 }
 
 // renderChatResponse translates the core chain's Anthropic-shaped answer back
@@ -695,6 +858,7 @@ func renderChatResponse(w http.ResponseWriter, cw *wireCapture, norm *wireNorm) 
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
 			Type  string          `json:"type"`
+			ID    string          `json:"id"`
 			Text  string          `json:"text"`
 			Name  string          `json:"name"`
 			Input json.RawMessage `json:"input"`
@@ -714,11 +878,33 @@ func renderChatResponse(w http.ResponseWriter, cw *wireCapture, norm *wireNorm) 
 		return
 	}
 	content := ""
+	var toolCalls []map[string]any
 	if norm.syntheticTool != "" {
 		for _, b := range msg.Content {
 			if b.Type == "tool_use" && b.Name == norm.syntheticTool {
 				content = string(b.Input)
 				break
+			}
+		}
+	} else {
+		for idx, b := range msg.Content {
+			if b.Type == "tool_use" {
+				callID := b.ID
+				if callID == "" {
+					callID = fmt.Sprintf("call_%d", idx)
+				}
+				args := "{}"
+				if len(b.Input) > 0 {
+					args = string(b.Input)
+				}
+				toolCalls = append(toolCalls, map[string]any{
+					"id":   callID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      b.Name,
+						"arguments": args,
+					},
+				})
 			}
 		}
 	}
@@ -732,8 +918,18 @@ func renderChatResponse(w http.ResponseWriter, cw *wireCapture, norm *wireNorm) 
 		content = sb.String()
 	}
 	finish := "stop"
-	if msg.StopReason == "max_tokens" {
+	switch {
+	case msg.StopReason == "max_tokens":
 		finish = "length"
+	case norm.syntheticTool == "" && (msg.StopReason == "tool_use" || len(toolCalls) > 0):
+		finish = "tool_calls"
+	}
+	msgObj := map[string]any{"role": "assistant", "content": content}
+	if len(toolCalls) > 0 {
+		if content == "" {
+			msgObj["content"] = nil
+		}
+		msgObj["tool_calls"] = toolCalls
 	}
 	prompt := msg.Usage.InputTokens + msg.Usage.CacheCreationInputTokens + msg.Usage.CacheReadInputTokens
 	w.WriteHeader(http.StatusOK)
@@ -744,7 +940,7 @@ func renderChatResponse(w http.ResponseWriter, cw *wireCapture, norm *wireNorm) 
 		"model":   norm.requestedModel,
 		"choices": []map[string]any{{
 			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": content},
+			"message":       msgObj,
 			"finish_reason": finish,
 		}},
 		"usage": map[string]any{
@@ -753,6 +949,379 @@ func renderChatResponse(w http.ResponseWriter, cw *wireCapture, norm *wireNorm) 
 			"total_tokens":      prompt + msg.Usage.OutputTokens,
 		},
 	})
+}
+
+// openaiStreamWriter translates an Anthropic /v1/messages SSE stream into
+// OpenAI Chat Completions SSE chunks on the fly, flushing immediately so
+// interactive harnesses (`agy`) receive tokens and tool calls unbuffered.
+// Non-200 or non-SSE responses fall back to buffered error rendering.
+type openaiStreamWriter struct {
+	w       http.ResponseWriter
+	flusher http.Flusher
+	norm    *wireNorm
+	header  http.Header
+
+	decided  bool
+	isStream bool
+	errCap   *wireCapture
+
+	lineBuf    bytes.Buffer
+	chatID     string
+	created    int64
+	roleSent   bool
+	finishSent bool
+
+	blockKind   map[int]string
+	toolSlot    map[int]int
+	nextToolIdx int
+
+	inTok, outTok, cacheCreateTok, cacheReadTok int
+}
+
+func newOpenAIStreamWriter(w http.ResponseWriter, norm *wireNorm) *openaiStreamWriter {
+	fl, _ := w.(http.Flusher)
+	return &openaiStreamWriter{
+		w:         w,
+		flusher:   fl,
+		norm:      norm,
+		header:    make(http.Header),
+		created:   time.Now().Unix(),
+		blockKind: map[int]string{},
+		toolSlot:  map[int]int{},
+	}
+}
+
+func (s *openaiStreamWriter) Header() http.Header { return s.header }
+
+func (s *openaiStreamWriter) WriteHeader(code int) {
+	if s.decided {
+		return
+	}
+	s.decided = true
+	ct := strings.ToLower(s.header.Get("Content-Type"))
+	if code < 200 || code > 299 || s.header.Get("X-Switch-Quota") == "exhausted" || !strings.Contains(ct, "text/event-stream") {
+		s.isStream = false
+		s.errCap = newWireCapture()
+		for k, vs := range s.header {
+			s.errCap.header[k] = vs
+		}
+		s.errCap.WriteHeader(code)
+		return
+	}
+	s.isStream = true
+	s.w.Header().Set("Content-Type", "text/event-stream")
+	s.w.Header().Set("Cache-Control", "no-cache")
+	s.w.Header().Set("X-Switch-Wire", "openai")
+	s.w.Header().Set("X-Switch-Class", s.norm.class.renderedID())
+	if ra := s.header.Get("Retry-After"); ra != "" {
+		s.w.Header().Set("Retry-After", ra)
+	}
+	for _, k := range []string{"X-Switch-Decision", "X-Switch-Health", "X-Switch-Why"} {
+		if v := s.header.Get(k); v != "" {
+			s.w.Header().Set(k, v)
+		}
+	}
+	s.w.WriteHeader(http.StatusOK)
+	s.Flush()
+}
+
+func (s *openaiStreamWriter) Write(p []byte) (int, error) {
+	if !s.decided {
+		s.WriteHeader(http.StatusOK)
+	}
+	if !s.isStream {
+		return s.errCap.Write(p)
+	}
+	n := len(p)
+	s.lineBuf.Write(p)
+	for {
+		b := s.lineBuf.Bytes()
+		nl := bytes.IndexByte(b, '\n')
+		if nl < 0 {
+			break
+		}
+		line := strings.TrimRight(string(b[:nl]), "\r")
+		s.lineBuf.Next(nl + 1)
+		s.processSSELine(line)
+	}
+	return n, nil
+}
+
+func (s *openaiStreamWriter) Flush() {
+	if s.isStream && s.flusher != nil {
+		s.flusher.Flush()
+	}
+}
+
+func (s *openaiStreamWriter) overlayUsage(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var u struct {
+		InputTokens              *int `json:"input_tokens"`
+		OutputTokens             *int `json:"output_tokens"`
+		CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
+	}
+	if json.Unmarshal(raw, &u) != nil {
+		return
+	}
+	if u.InputTokens != nil && (*u.InputTokens > 0 || s.inTok == 0) {
+		s.inTok = *u.InputTokens
+	}
+	if u.OutputTokens != nil && (*u.OutputTokens > 0 || s.outTok == 0) {
+		s.outTok = *u.OutputTokens
+	}
+	if u.CacheCreationInputTokens != nil && (*u.CacheCreationInputTokens > 0 || s.cacheCreateTok == 0) {
+		s.cacheCreateTok = *u.CacheCreationInputTokens
+	}
+	if u.CacheReadInputTokens != nil && (*u.CacheReadInputTokens > 0 || s.cacheReadTok == 0) {
+		s.cacheReadTok = *u.CacheReadInputTokens
+	}
+}
+
+func (s *openaiStreamWriter) chunkID() string {
+	if s.chatID != "" {
+		return s.chatID
+	}
+	return "chatcmpl-stream"
+}
+
+func (s *openaiStreamWriter) emitChunk(choices []map[string]any, usage map[string]any) {
+	payload := map[string]any{
+		"id":      s.chunkID(),
+		"object":  "chat.completion.chunk",
+		"created": s.created,
+		"model":   s.norm.requestedModel,
+		"choices": choices,
+	}
+	if usage != nil {
+		payload["usage"] = usage
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_, _ = s.w.Write([]byte("data: "))
+	_, _ = s.w.Write(b)
+	_, _ = s.w.Write([]byte("\n\n"))
+	s.Flush()
+}
+
+func (s *openaiStreamWriter) emitDelta(delta map[string]any, finish any) {
+	if !s.roleSent {
+		s.roleSent = true
+		if _, has := delta["role"]; !has {
+			d2 := make(map[string]any, len(delta)+1)
+			d2["role"] = "assistant"
+			for k, v := range delta {
+				d2[k] = v
+			}
+			delta = d2
+		}
+	}
+	s.emitChunk([]map[string]any{{
+		"index":         0,
+		"delta":         delta,
+		"finish_reason": finish,
+	}}, nil)
+}
+
+func (s *openaiStreamWriter) processSSELine(line string) {
+	if !strings.HasPrefix(line, "data:") {
+		return
+	}
+	data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if data == "" || data == "[DONE]" {
+		return
+	}
+	var ev struct {
+		Type         string          `json:"type"`
+		Index        *int            `json:"index"`
+		Message      json.RawMessage `json:"message"`
+		ContentBlock json.RawMessage `json:"content_block"`
+		Delta        json.RawMessage `json:"delta"`
+		Usage        json.RawMessage `json:"usage"`
+		Error        json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal([]byte(data), &ev) != nil {
+		return
+	}
+	switch ev.Type {
+	case "message_start":
+		var m struct {
+			ID    string          `json:"id"`
+			Usage json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal(ev.Message, &m) == nil {
+			if m.ID != "" {
+				s.chatID = "chatcmpl-" + m.ID
+			}
+			s.overlayUsage(m.Usage)
+		}
+		if !s.roleSent {
+			s.emitDelta(map[string]any{"role": "assistant", "content": ""}, nil)
+		}
+	case "content_block_start":
+		if ev.Index == nil {
+			return
+		}
+		idx := *ev.Index
+		var cb struct {
+			Type  string          `json:"type"`
+			ID    string          `json:"id"`
+			Name  string          `json:"name"`
+			Text  string          `json:"text"`
+			Input json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(ev.ContentBlock, &cb) != nil {
+			return
+		}
+		switch cb.Type {
+		case "text":
+			s.blockKind[idx] = "text"
+			if cb.Text != "" {
+				s.emitDelta(map[string]any{"content": cb.Text}, nil)
+			}
+		case "tool_use":
+			if s.norm.syntheticTool != "" && cb.Name == s.norm.syntheticTool {
+				s.blockKind[idx] = "synthetic_tool"
+				if len(cb.Input) > 0 && string(cb.Input) != "{}" {
+					s.emitDelta(map[string]any{"content": string(cb.Input)}, nil)
+				}
+				return
+			}
+			s.blockKind[idx] = "tool_use"
+			slot := s.nextToolIdx
+			s.nextToolIdx++
+			s.toolSlot[idx] = slot
+			callID := cb.ID
+			if callID == "" {
+				callID = fmt.Sprintf("call_%d", slot)
+			}
+			initArgs := ""
+			if len(cb.Input) > 0 && string(cb.Input) != "{}" {
+				initArgs = string(cb.Input)
+			}
+			s.emitDelta(map[string]any{
+				"tool_calls": []map[string]any{{
+					"index": slot,
+					"id":    callID,
+					"type":  "function",
+					"function": map[string]any{
+						"name":      cb.Name,
+						"arguments": initArgs,
+					},
+				}},
+			}, nil)
+		default:
+			s.blockKind[idx] = cb.Type
+		}
+	case "content_block_delta":
+		if ev.Index == nil {
+			return
+		}
+		idx := *ev.Index
+		var d struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			PartialJSON string `json:"partial_json"`
+		}
+		if json.Unmarshal(ev.Delta, &d) != nil {
+			return
+		}
+		switch d.Type {
+		case "text_delta":
+			if d.Text != "" {
+				s.emitDelta(map[string]any{"content": d.Text}, nil)
+			}
+		case "input_json_delta":
+			if d.PartialJSON == "" {
+				return
+			}
+			if s.blockKind[idx] == "synthetic_tool" {
+				s.emitDelta(map[string]any{"content": d.PartialJSON}, nil)
+				return
+			}
+			slot, ok := s.toolSlot[idx]
+			if !ok {
+				slot = s.nextToolIdx
+				s.nextToolIdx++
+				s.toolSlot[idx] = slot
+			}
+			s.emitDelta(map[string]any{
+				"tool_calls": []map[string]any{{
+					"index": slot,
+					"function": map[string]any{
+						"arguments": d.PartialJSON,
+					},
+				}},
+			}, nil)
+		}
+	case "message_delta":
+		s.overlayUsage(ev.Usage)
+		var d struct {
+			StopReason string `json:"stop_reason"`
+		}
+		_ = json.Unmarshal(ev.Delta, &d)
+		finish := "stop"
+		switch {
+		case d.StopReason == "max_tokens":
+			finish = "length"
+		case s.norm.syntheticTool == "" && (d.StopReason == "tool_use" || s.nextToolIdx > 0):
+			finish = "tool_calls"
+		}
+		s.finishSent = true
+		s.emitDelta(map[string]any{}, finish)
+	case "error":
+		var errObj struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(ev.Error, &errObj)
+		msg := defaultString(errObj.Message, "upstream stream error")
+		typ := defaultString(errObj.Type, "api_error")
+		b, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"message": msg, "type": typ, "code": typ},
+		})
+		_, _ = s.w.Write([]byte("data: "))
+		_, _ = s.w.Write(b)
+		_, _ = s.w.Write([]byte("\n\n"))
+		s.Flush()
+	}
+}
+
+func (s *openaiStreamWriter) finish() {
+	if !s.decided {
+		s.errCap = newWireCapture()
+		renderChatResponse(s.w, s.errCap, s.norm)
+		return
+	}
+	if !s.isStream {
+		renderChatResponse(s.w, s.errCap, s.norm)
+		return
+	}
+	if rem := strings.TrimRight(s.lineBuf.String(), "\r\n"); rem != "" {
+		s.lineBuf.Reset()
+		s.processSSELine(rem)
+	}
+	if !s.finishSent {
+		finish := "stop"
+		if s.norm.syntheticTool == "" && s.nextToolIdx > 0 {
+			finish = "tool_calls"
+		}
+		s.emitDelta(map[string]any{}, finish)
+	}
+	if s.norm.includeUsage {
+		prompt := s.inTok + s.cacheCreateTok + s.cacheReadTok
+		s.emitChunk([]map[string]any{}, map[string]any{
+			"prompt_tokens":     prompt,
+			"completion_tokens": s.outTok,
+			"total_tokens":      prompt + s.outTok,
+		})
+	}
+	_, _ = s.w.Write([]byte("data: [DONE]\n\n"))
+	s.Flush()
 }
 
 // openaiWireHandler is the door: normalize, rate-limit, mark the context, and
@@ -784,10 +1353,14 @@ func openaiWireHandler(core http.Handler) http.Handler {
 				"class " + norm.class.Class + " is over its wire rate limit"}, "30")
 			return
 		}
+		deadline := wireDeadline
+		if norm.stream {
+			deadline = wireStreamDeadline
+		}
 		// ctxKeyProxyDeadline tags this WithTimeout as PROXY-owned so §3 Rule 0
 		// can confirm a DeadlineExceeded is ours, not the client's (#122).
 		ctx, cancel := context.WithTimeout(
-			context.WithValue(r.Context(), ctxKeyProxyDeadline, true), wireDeadline)
+			context.WithValue(r.Context(), ctxKeyProxyDeadline, true), deadline)
 		defer cancel()
 		ctx = context.WithValue(ctx, wireKey, "openai")
 		r2 := r.Clone(ctx)
@@ -796,12 +1369,18 @@ func openaiWireHandler(core http.Handler) http.Handler {
 		r2.Body = io.NopCloser(bytes.NewReader(norm.anthropicBody))
 		r2.ContentLength = int64(len(norm.anthropicBody))
 		r2.Header.Set("Content-Type", "application/json")
-		// The capture must hold plain JSON: without this a gzip-negotiating
-		// client would make the upstream compress and the renderer read garbage.
+		// The capture/stream translator must read plain bytes: without this a
+		// gzip-negotiating client would make the upstream compress.
 		// (Go's transport re-adds its own gzip and decodes it transparently.)
 		r2.Header.Del("Accept-Encoding")
 		// x-claude-code-session-id passes through untouched: class stickiness
 		// wants it, and D9 safety comes from the context marker, not the header.
+		if norm.stream {
+			sw := newOpenAIStreamWriter(w, norm)
+			core.ServeHTTP(sw, r2)
+			sw.finish()
+			return
+		}
 		cw := newWireCapture()
 		core.ServeHTTP(cw, r2)
 		renderChatResponse(w, cw, norm)

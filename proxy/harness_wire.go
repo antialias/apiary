@@ -131,6 +131,7 @@ type taskRun struct {
 	id            string
 	tenantID      string
 	className     string
+	consumer      string
 	session       string
 	parentHarness string
 	effort        string
@@ -358,7 +359,7 @@ func (tn *tenant) bindTask(req taskBindReq, startIndex int, tried map[string]boo
 				continue
 			}
 			why := taskWhyLine(className, m, m.Account, dialCheck{}, true, "")
-			run := tn.createTaskRun(req, className, idx, tried, m, m.Account, why, now)
+			run := tn.createTaskRun(req, className, cls.Consumer, idx, tried, m, m.Account, why, now)
 			return http.StatusCreated, taskBindResp{
 				Run:       run.id,
 				Member:    makeTaskMemberSpec(m, req.Effort),
@@ -372,7 +373,7 @@ func (tn *tenant) bindTask(req taskBindReq, startIndex int, tried map[string]boo
 			continue
 		}
 		why := taskWhyLine(className, m, acct, chk, false, walkFrom)
-		run := tn.createTaskRun(req, className, idx, tried, m, acct, why, now)
+		run := tn.createTaskRun(req, className, cls.Consumer, idx, tried, m, acct, why, now)
 		return http.StatusCreated, taskBindResp{
 			Run:       run.id,
 			Member:    makeTaskMemberSpec(m, req.Effort),
@@ -389,7 +390,7 @@ func (tn *tenant) bindTask(req taskBindReq, startIndex int, tried map[string]boo
 	return http.StatusConflict, tn.taskUnavailableBody(cls, routes, pots, ledger, now), nil
 }
 
-func (tn *tenant) createTaskRun(req taskBindReq, className string, idx int, prevTried map[string]bool, m classMemberPref, acct, why string, now time.Time) *taskRun {
+func (tn *tenant) createTaskRun(req taskBindReq, className, consumer string, idx int, prevTried map[string]bool, m classMemberPref, acct, why string, now time.Time) *taskRun {
 	tried := map[string]bool{m.ID: true}
 	for k, v := range prevTried {
 		if v {
@@ -400,6 +401,7 @@ func (tn *tenant) createTaskRun(req taskBindReq, className string, idx int, prev
 		id:            newTaskRunID(),
 		tenantID:      tn.id,
 		className:     className,
+		consumer:      consumer,
 		session:       strings.TrimSpace(req.Session),
 		parentHarness: strings.TrimSpace(req.ParentHarness),
 		effort:        strings.TrimSpace(req.Effort),
@@ -495,8 +497,9 @@ func (tn *tenant) reportTask(runID string, req taskReportReq, now time.Time) (in
 	outcome := adapter.ParseReport(req, run.member, run.prime)
 
 	// 1. Report any usage_raw window readings to the brain (and local overlay).
+	var hr headerReading
 	if len(outcome.windows) > 0 && run.account != "" {
-		hr := headerReading{asOf: now, windows: outcome.windows}
+		hr = headerReading{asOf: now, windows: outcome.windows}
 		tn.recMu.Lock()
 		tn.readings[run.account] = hr
 		tn.recMu.Unlock()
@@ -512,20 +515,37 @@ func (tn *tenant) reportTask(runID string, req taskReportReq, now time.Time) (in
 		if mdl == "" {
 			mdl = run.member.Model
 		}
-		var mdlPtr *string
-		if mdl != "" {
-			mdlPtr = &mdl
+		if mdl == "" {
+			mdl = run.member.Harness
+		}
+		readAt := unixSeconds(now)
+		headAt := unixSeconds(run.started)
+		if headAt > readAt {
+			headAt = readAt
+		}
+		stdSpeed := "standard"
+		var whyPtr *string
+		if outcome.refusal != nil {
+			whyPtr = strOrNil(defaultString(outcome.reason, "task_failed"))
+		}
+		var readings map[string]servedReading
+		if len(hr.windows) > 0 {
+			readings = servedReadings(hr)
 		}
 		ev := servedEvent{
 			id:        newTaskRunID(),
 			account:   run.account,
-			readAt:    unixSeconds(now),
-			headAt:    unixSeconds(run.started),
+			readAt:    readAt,
+			headAt:    headAt,
+			readings:  readings,
+			consumer:  strOrNil(run.consumer),
 			selection: &sel,
 			member:    &mem,
-			model:     mdlPtr,
+			model:     &mdl,
+			speed:     &stdSpeed,
 			tokens:    *outcome.tokens,
 			complete:  outcome.refusal == nil,
+			why:       whyPtr,
 		}
 		tn.reportServedEvent(ev)
 	}
