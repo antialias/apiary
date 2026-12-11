@@ -66,6 +66,36 @@ func TestGeminiSchemaSanitizer(t *testing.T) {
 	if len(req) != 1 || req[0] != "path" {
 		t.Fatalf("required = %v, want [path] (missing_prop pruned)", req)
 	}
+
+	// Array without items gets a default items schema; tuple items uses first element;
+	// parameterless object returns nil so parameters is omitted; integer enum is dropped.
+	edge := sanitizeGeminiSchema(json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"batch": {"type": "array"},
+			"pair": {"type": "array", "items": [{"type": "string"}, {"type": "integer"}]},
+			"level": {"type": "integer", "enum": [1, 2, 3]},
+			"meta": {"type": "object", "properties": {}}
+		}
+	}`))
+	eprops := edge["properties"].(map[string]any)
+	batchItems := eprops["batch"].(map[string]any)["items"].(map[string]any)
+	if batchItems["type"] != "object" {
+		t.Fatalf("batch.items = %+v, want {type:object}", batchItems)
+	}
+	pairItems := eprops["pair"].(map[string]any)["items"].(map[string]any)
+	if pairItems["type"] != "string" {
+		t.Fatalf("pair.items = %+v, want {type:string}", pairItems)
+	}
+	if _, hasEnum := eprops["level"].(map[string]any)["enum"]; hasEnum {
+		t.Fatalf("integer enum should be stripped: %+v", eprops["level"])
+	}
+	if _, hasEmptyProps := eprops["meta"].(map[string]any)["properties"]; hasEmptyProps {
+		t.Fatalf("empty nested properties should be omitted: %+v", eprops["meta"])
+	}
+	if got := sanitizeGeminiSchema(json.RawMessage(`{"type":"object","properties":{}}`)); got != nil {
+		t.Fatalf("empty root object should return nil, got %+v", got)
+	}
 }
 
 func TestGeminiThinkingLevelMapping(t *testing.T) {

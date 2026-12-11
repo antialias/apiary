@@ -592,14 +592,17 @@ func sanitizeGeminiSchema(raw json.RawMessage) map[string]any {
 	}
 	cleaned := cleanGeminiSchemaNode(root, defs, map[string]bool{})
 	if cleaned == nil {
-		return map[string]any{"type": "object", "properties": map[string]any{}}
+		return nil
 	}
 	if _, hasType := cleaned["type"]; !hasType {
 		cleaned["type"] = "object"
 	}
+	// Gemini rejects OBJECT schemas with empty properties maps; a parameterless
+	// function should omit parameters altogether rather than sending empty {}.
 	if cleaned["type"] == "object" {
-		if _, hasProps := cleaned["properties"]; !hasProps {
-			cleaned["properties"] = map[string]any{}
+		props, _ := cleaned["properties"].(map[string]any)
+		if len(props) == 0 {
+			return nil
 		}
 	}
 	return cleaned
@@ -720,22 +723,23 @@ func cleanGeminiSchemaNode(node map[string]any, defs map[string]map[string]any, 
 		}
 	}
 	if enumArr, ok := node["enum"].([]any); ok && len(enumArr) > 0 {
-		var strs []string
-		for _, v := range enumArr {
-			if v == nil {
-				out["nullable"] = true
-				continue
+		// Gemini OpenAPI 3.0 only accepts enum on type: "string".
+		if t, _ := out["type"].(string); t == "" || t == "string" {
+			var strs []string
+			for _, v := range enumArr {
+				if v == nil {
+					out["nullable"] = true
+					continue
+				}
+				if s, ok := v.(string); ok {
+					strs = append(strs, s)
+				} else {
+					b, _ := json.Marshal(v)
+					strs = append(strs, string(b))
+				}
 			}
-			if s, ok := v.(string); ok {
-				strs = append(strs, s)
-			} else {
-				b, _ := json.Marshal(v)
-				strs = append(strs, string(b))
-			}
-		}
-		if len(strs) > 0 {
-			out["enum"] = strs
-			if _, hasType := out["type"]; !hasType {
+			if len(strs) > 0 {
+				out["enum"] = strs
 				out["type"] = "string"
 			}
 		}
@@ -761,29 +765,64 @@ func cleanGeminiSchemaNode(node map[string]any, defs map[string]map[string]any, 
 				}
 			}
 		}
-		out["properties"] = cleanProps
+		if len(cleanProps) > 0 {
+			out["properties"] = cleanProps
+			if reqArr, ok := node["required"].([]any); ok {
+				var req []string
+				for _, r := range reqArr {
+					if rs, ok := r.(string); ok && cleanProps[rs] != nil {
+						req = append(req, rs)
+					}
+				}
+				if len(req) > 0 {
+					out["required"] = req
+				}
+			}
+		}
 		if _, hasType := out["type"]; !hasType {
 			out["type"] = "object"
 		}
-		if reqArr, ok := node["required"].([]any); ok {
-			var req []string
-			for _, r := range reqArr {
-				if rs, ok := r.(string); ok && cleanProps[rs] != nil {
-					req = append(req, rs)
-				}
-			}
-			if len(req) > 0 {
-				out["required"] = req
-			}
-		}
 	}
-	if items, ok := node["items"].(map[string]any); ok {
-		if ci := cleanGeminiSchemaNode(items, defs, seen); ci != nil {
+	switch iv := node["items"].(type) {
+	case map[string]any:
+		if ci := cleanGeminiSchemaNode(iv, defs, seen); ci != nil {
 			out["items"] = ci
 			if _, hasType := out["type"]; !hasType {
 				out["type"] = "array"
 			}
 		}
+	case []any:
+		for _, elem := range iv {
+			if em, ok := elem.(map[string]any); ok {
+				if ci := cleanGeminiSchemaNode(em, defs, seen); ci != nil {
+					out["items"] = ci
+					if _, hasType := out["type"]; !hasType {
+						out["type"] = "array"
+					}
+					break
+				}
+			}
+		}
+	}
+	if out["items"] == nil {
+		if pref, ok := node["prefixItems"].([]any); ok {
+			for _, elem := range pref {
+				if em, ok := elem.(map[string]any); ok {
+					if ci := cleanGeminiSchemaNode(em, defs, seen); ci != nil {
+						out["items"] = ci
+						if _, hasType := out["type"]; !hasType {
+							out["type"] = "array"
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	// Gemini rejects type: "array" without an items schema (seen on Claude Code
+	// built-in/MCP tool definitions such as batch/items fields).
+	if out["type"] == "array" && out["items"] == nil {
+		out["items"] = map[string]any{"type": "object"}
 	}
 	if _, hasType := out["type"]; !hasType && out["anyOf"] == nil {
 		out["type"] = "string"
