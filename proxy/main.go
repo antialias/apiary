@@ -1767,9 +1767,21 @@ func (t *failoverTransport) tripWithReauth(req *http.Request) (*http.Response, e
 	return t.tripHop(req)
 }
 
+// localRejectWire is implemented by wires that need to return a client-facing
+// HTTP error (such as 400 for an unsupported stateful protocol beta) without
+// dialing upstream or triggering member failover.
+type localRejectWire interface {
+	localReject(info reqInfo) *http.Response
+}
+
 // tripHop is tripWithReauth's hop, within whatever deadline it was given.
 func (t *failoverTransport) tripHop(req *http.Request) (*http.Response, error) {
 	if info, ok := req.Context().Value(infoKey).(reqInfo); ok {
+		if lw, ok := info.wire.(localRejectWire); ok {
+			if resp := lw.localReject(info); resp != nil {
+				return resp, nil
+			}
+		}
 		if tw, ok := info.wire.(tripWire); ok && info.wire.owns(req) && info.imageModel != "" {
 			return tw.trip(req, info)
 		}

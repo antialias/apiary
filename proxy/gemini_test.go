@@ -267,6 +267,73 @@ func TestGeminiStructuredToolChoiceNonStreaming(t *testing.T) {
 	}
 }
 
+func TestGeminiTextSignatureNotTrailingRedacted(t *testing.T) {
+	// A final text part carrying a Gemini thoughtSignature must NOT emit a
+	// trailing redacted_thinking block after text (which makes Claude Code -p
+	// print empty stdout).
+	sse := "data: {\"responseId\":\"r_txt\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK-GEMINI\",\"thoughtSignature\":\"SIG_TEXT_FINAL\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":10,\"totalTokenCount\":65}}\n\n"
+
+	var buf bytes.Buffer
+	if err := translateGeminiSSE(strings.NewReader(sse), &buf, "gemini-4-neon", 1.0, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("translateGeminiSSE: %v", err)
+	}
+	if strings.Contains(buf.String(), `"type":"redacted_thinking"`) {
+		t.Fatalf("unexpected trailing redacted_thinking in text SSE:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), `"OK-GEMINI"`) {
+		t.Fatalf("missing text in SSE:\n%s", buf.String())
+	}
+
+	st, agg := aggregateGeminiSSE(strings.NewReader(sse), "gemini-4-neon", 1.0, nil, nil, nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("status = %d", st)
+	}
+	var msg struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(agg, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Content) != 1 || msg.Content[0].Type != "text" || msg.Content[0].Text != "OK-GEMINI" {
+		t.Fatalf("content = %+v, want single text block", msg.Content)
+	}
+}
+
+func TestGeminiThreadContinueLocalReject(t *testing.T) {
+	contBody := []byte(`{"model":"gemini-4-neon","thread":{"type":"continue","previous_message_id":"msg_gem_1"},"messages":[{"role":"user","content":"follow up"}]}`)
+	if !isAnthropicThreadContinue(contBody) {
+		t.Fatal("expected isAnthropicThreadContinue=true")
+	}
+	createBody := []byte(`{"model":"gemini-4-neon","thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}`)
+	if isAnthropicThreadContinue(createBody) {
+		t.Fatal("expected isAnthropicThreadContinue=false for create")
+	}
+	w := googleWire{key: func(_ *tenant, _ context.Context, _ string) (string, error) { return "k-test", nil }}
+	tn := newTenant(tenantRow{Tenant: "ten_test"})
+	tn.pref.mu.Lock()
+	tn.pref.accounts = map[string]acctStanding{"g-one": {Provider: "google", Kind: "api"}}
+	tn.pref.mu.Unlock()
+	info := reqInfo{tenant: tn, poolAccount: "g-one"}
+	if msg := w.prepare(&info, contBody, "/v1/messages"); msg != "" {
+		t.Fatalf("prepare refused continue (would failover instead of 400): %s", msg)
+	}
+	resp := w.localReject(info)
+	if resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("localReject = %+v, want 400", resp)
+	}
+	translated := w.translateError(resp, info)
+	if translated.StatusCode != http.StatusBadRequest {
+		t.Fatalf("translated status = %d, want 400", translated.StatusCode)
+	}
+	b, _ := io.ReadAll(translated.Body)
+	if !strings.Contains(string(b), "invalid_request_error") || !strings.Contains(string(b), "message-threads continue") {
+		t.Fatalf("unexpected translated 400 body: %s", b)
+	}
+}
+
 func TestGeminiThoughtSignatureRoundTripAndStrip(t *testing.T) {
 	// 1. Gemini SSE returns thought+sig, functionCall+sig, then text.
 	sse := "data: {\"responseId\":\"r1\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"checking files\",\"thoughtSignature\":\"SIG_THOUGHT_1\"}]}}]}\n\n" +

@@ -223,6 +223,20 @@ type geminiAnthReq struct {
 		Type         string `json:"type"`
 		BudgetTokens int    `json:"budget_tokens"`
 	} `json:"thinking"`
+	Thread struct {
+		Type string `json:"type"`
+	} `json:"thread"`
+}
+
+// isAnthropicThreadContinue reports whether body uses Anthropic's stateful
+// message-threads continue protocol (sending only delta messages/no tools).
+func isAnthropicThreadContinue(body []byte) bool {
+	var t struct {
+		Thread struct {
+			Type string `json:"type"`
+		} `json:"thread"`
+	}
+	return json.Unmarshal(body, &t) == nil && strings.EqualFold(t.Thread.Type, "continue")
 }
 
 func decodeGeminiAnthBlocks(raw json.RawMessage) ([]geminiAnthBlock, error) {
@@ -1168,11 +1182,12 @@ func (g *geminiStream) handleChunk(ch geminiSSEChunk) {
 				"index": g.idx,
 				"delta": map[string]any{"type": "text_delta", "text": part.Text},
 			})
-			if part.ThoughtSignature != "" {
-				g.emitRedactedCarrier(geminiSigCarrier{Kind: "p", Sig: part.ThoughtSignature})
-			}
+			// Do not emit a trailing redacted_thinking carrier after text:
+			// Gemini only enforces thoughtSignature on functionCall parts, and a
+			// trailing redacted_thinking block causes Claude Code -p to treat the
+			// final block as non-text and print empty stdout.
 		case part.ThoughtSignature != "":
-			g.emitRedactedCarrier(geminiSigCarrier{Kind: "p", Sig: part.ThoughtSignature})
+			// Ignore bare trailing signatures after text for the same reason.
 		}
 	}
 }
@@ -1397,20 +1412,8 @@ func aggregateGeminiSSE(r io.Reader, model string, ratio float64, mark *scaleMar
 			case part.Text != "":
 				flushThink("")
 				curText.WriteString(part.Text)
-				if part.ThoughtSignature != "" {
-					flushText()
-					blocks = append(blocks, map[string]any{
-						"type": "redacted_thinking",
-						"data": encodeGeminiSig(geminiSigCarrier{Kind: "p", Sig: part.ThoughtSignature}),
-					})
-				}
 			case part.ThoughtSignature != "":
-				flushThink("")
-				flushText()
-				blocks = append(blocks, map[string]any{
-					"type": "redacted_thinking",
-					"data": encodeGeminiSig(geminiSigCarrier{Kind: "p", Sig: part.ThoughtSignature}),
-				})
+				// Do not emit trailing redacted_thinking after text (see handleChunk).
 			}
 		}
 		return true

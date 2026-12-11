@@ -157,10 +157,6 @@ func (w googleWire) prepare(info *reqInfo, body []byte, inPath string) string {
 	if inPath != "/v1/messages" {
 		return "the google gemini lane serves /v1/messages only (got " + inPath + ")"
 	}
-	gbody, cs, model, err := translateAnthropicToGemini(body)
-	if err != nil {
-		return "gemini translation failed: " + err.Error()
-	}
 	account := info.poolAccount
 	if account == "" && info.check.Pot != "" {
 		account, _, _ = strings.Cut(info.check.Pot, "/")
@@ -175,12 +171,52 @@ func (w googleWire) prepare(info *reqInfo, body []byte, inPath string) string {
 	if err != nil {
 		return "no Google key for " + account + ": " + err.Error()
 	}
+	if isAnthropicThreadContinue(body) {
+		// Reject stateful message-threads continue locally (400 in tripHop) so
+		// Claude Code immediately falls back to thread: create with full history
+		// instead of silently losing context on plain-text follow-up turns.
+		var m struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &m)
+		info.body = nil
+		info.token = key
+		info.account = m.Model
+		info.poolAccount = account
+		info.clientStream = m.Stream
+		return ""
+	}
+	gbody, cs, model, err := translateAnthropicToGemini(body)
+	if err != nil {
+		return "gemini translation failed: " + err.Error()
+	}
 	info.body = gbody
 	info.token = key
 	info.account = model
 	info.poolAccount = account
 	info.clientStream = cs
 	return ""
+}
+
+// localReject short-circuits stateful message-threads continue requests with a
+// client 400 so Claude Code resends full messages without dialing Google or
+// failing over away from Gemini.
+func (googleWire) localReject(info reqInfo) *http.Response {
+	if info.imageModel != "" || len(info.body) > 0 {
+		return nil
+	}
+	msg := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"message-threads continue is not supported on this provider; resend full messages"}}`
+	return &http.Response{
+		StatusCode:    http.StatusBadRequest,
+		Status:        "400 Bad Request",
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(strings.NewReader(msg)),
+		ContentLength: int64(len(msg)),
+	}
 }
 
 // apply stamps the Gemini backend path, headers and replayable body onto out.
