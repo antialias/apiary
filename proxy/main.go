@@ -2986,6 +2986,8 @@ func switchHandler(w http.ResponseWriter, r *http.Request) {
 	case "/_switch/session":
 		// What a status line draws for one session (docs/session-facts.md).
 		sessionHandler(w, r)
+	case "/_switch/task":
+		taskHandlerFor(w, r, lanTenant())
 	case "/_switch/status":
 		// The per-tenant keys nest under members.<tenant> (MEMBERS-PLAN 1b),
 		// the household's under members[lan_tenant]; the proxy-wide keys stay
@@ -3036,6 +3038,10 @@ func switchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(snap)
 	default:
+		if strings.HasPrefix(r.URL.Path, hpDoorTaskPrefix) {
+			taskHandlerFor(w, r, lanTenant())
+			return
+		}
 		http.NotFound(w, r)
 	}
 }

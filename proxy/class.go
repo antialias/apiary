@@ -62,10 +62,16 @@ import (
 type classMemberPref struct {
 	ID            string `json:"id"`
 	Priority      int    `json:"priority"`
-	Kind          string `json:"kind"`     // "anthropic" | "provider"
+	Kind          string `json:"kind"`     // "anthropic" | "provider" | "harness"
 	Lane          string `json:"lane"`     // anthropic members: the lane whose account serves this
 	Provider      string `json:"provider"` // provider members: static provider name
 	Model         string `json:"model"`    // the concrete model id the class picker id is rewritten to
+	// Harness member fields (C18/C19): whole-harness task delegation.
+	Harness string `json:"harness,omitempty"` // harness registry id ("claude-code" | "codex" | "antigravity")
+	Account string `json:"account,omitempty"` // account-backed harness member
+	Class   string `json:"class,omitempty"`   // class-backed harness member (claude-code -> chat class)
+	Mode    string `json:"mode,omitempty"`    // fixed permission mode ("default" | "accept-edits" | "auto" | "skip-permissions" | "plan")
+	Effort  bool   `json:"effort,omitempty"`  // whether caller's effort reaches the harness
 	ContextWindow int    `json:"context_window"`
 	// AnthropicTokenRatio is r_p (#44): tokens this member's provider reports for
 	// a body over tokens Anthropic reports for the same body. The brain serves it

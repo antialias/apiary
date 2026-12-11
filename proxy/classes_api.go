@@ -13,6 +13,7 @@ import (
 type classGuidanceRow struct {
 	Class         string  `json:"class"`
 	ID            string  `json:"id"`
+	Kind          string  `json:"kind,omitempty"`
 	Display       string  `json:"display"`
 	ContextWindow int     `json:"context_window"`
 	Guidance      *string `json:"guidance"`
@@ -20,6 +21,8 @@ type classGuidanceRow struct {
 	// DirectModel is the Anthropic model that stands in for the class in a
 	// session that bypasses the proxy; "" when the class has no Anthropic member.
 	DirectModel string `json:"direct_model"`
+	// Members lists the harness rungs of a task class (Kind == "task").
+	Members []classTaskMember `json:"members,omitempty"`
 }
 
 // classesHandler serves the LAN tenant's class rows: the base-URL entry's list.
@@ -48,8 +51,13 @@ func serveClasses(w http.ResponseWriter, r *http.Request, tn *tenant) {
 	rows, source := tn.classRowsSnapshot()
 	classes := make([]classGuidanceRow, 0, len(rows))
 	for _, e := range rows {
-		// Keep the same advertise-set as registryClassRows (/v1/models).
-		if e.disabledReason != "" || e.pickerHidden {
+		if e.disabledReason != "" {
+			continue
+		}
+		isTask := e.Modality == modalityTask
+		// Keep chat picker rows matching /v1/models, plus C19 task classes
+		// (kind: "task") so the client catalogue can describe them.
+		if e.pickerHidden && !isTask {
 			continue
 		}
 		var guidance *string
@@ -57,11 +65,22 @@ func serveClasses(w http.ResponseWriter, r *http.Request, tn *tenant) {
 			g := e.Guidance
 			guidance = &g
 		}
-		classes = append(classes, classGuidanceRow{
+		row := classGuidanceRow{
 			Class: e.Class, ID: e.renderedID(), Display: e.Display,
 			ContextWindow: e.ContextWindow, Guidance: guidance, FirstChoice: e.FirstChoice,
 			DirectModel: e.DirectModel,
-		})
+		}
+		if isTask {
+			row.ID = e.Class
+			row.Kind = modalityTask
+			if e.TaskMembersJSON != "" {
+				var tm []classTaskMember
+				if json.Unmarshal([]byte(e.TaskMembersJSON), &tm) == nil {
+					row.Members = tm
+				}
+			}
+		}
+		classes = append(classes, row)
 	}
 	sort.Slice(classes, func(i, j int) bool { return classes[i].Class < classes[j].Class })
 	// Hash only the served array: source and process lifetime are not content.

@@ -94,14 +94,30 @@ type registryEntry struct {
 	// row no picker offers has no window to communicate.
 	pickerHidden bool
 
-	// Modality is what a class row serves (§2.9, C4): "" for chat, or
-	// modalityImage for the image door's class, which the chat door refuses
-	// and no picker lists. From the brain's class request_kind; persisted with
-	// the last-good rows, so a boot without the brain keeps it.
+	// Modality is what a class row serves (§2.9, C4, C18): "" for chat,
+	// modalityImage for the image door's class, or modalityTask for a
+	// whole-harness task class, which the chat door refuses and no picker lists.
+	// From the brain's class request_kind; persisted with the last-good rows.
 	Modality string `json:"modality,omitempty"`
+
+	// TaskMembersJSON is the JSON-encoded []classTaskMember summary of a
+	// modalityTask class (kept as a string so registryEntry remains comparable),
+	// surfaced on GET /_switch/classes for the client catalogue.
+	TaskMembersJSON string `json:"task_members_json,omitempty"`
 }
 
-const modalityImage = "image"
+// classTaskMember describes one harness member of a task class on /_switch/classes.
+type classTaskMember struct {
+	Harness string `json:"harness"`
+	Display string `json:"display"`
+	Effort  bool   `json:"effort"`
+}
+
+const (
+	modalityImage = "image"
+	modalityTask  = "task"
+	kindHarness   = "harness"
+)
 
 // modalityName is a row's modality in a refusal.
 func (e *registryEntry) modalityName() string {

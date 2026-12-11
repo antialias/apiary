@@ -292,7 +292,20 @@ func classMemberDisplay(m classMemberPref) string {
 			return name
 		}
 	}
+	if m.Kind == kindHarness {
+		return harnessDisplayName(m.Harness)
+	}
 	return m.Model
+}
+
+// harnessDisplayName returns the human display name of a harness id from harnessRegistry.
+func harnessDisplayName(id string) string {
+	for _, e := range harnessRegistry {
+		if e.ID == id {
+			return e.Name
+		}
+	}
+	return id
 }
 
 // classDirectModel is the model a session that bypasses the proxy runs the class
@@ -330,6 +343,31 @@ func deriveClassRows(classes map[string]classPref, prev []registryEntry, shapes 
 		sort.SliceStable(members, func(i, j int) bool { return members[i].Priority < members[j].Priority })
 		if len(members) > 0 {
 			e.FirstChoice = classMemberDisplay(members[0])
+		}
+		if e.Modality == modalityTask {
+			tm := make([]classTaskMember, 0, len(members))
+			for _, m := range members {
+				if m.Kind != kindHarness {
+					continue
+				}
+				disp := harnessDisplayName(m.Harness)
+				if m.Class != "" {
+					disp += " on " + m.Class
+				} else if m.Account != "" {
+					disp += " on " + m.Account
+				}
+				if m.Model != "" {
+					disp += " (" + m.Model + ")"
+				}
+				tm = append(tm, classTaskMember{
+					Harness: m.Harness,
+					Display: disp,
+					Effort:  m.Effort,
+				})
+			}
+			if b, err := json.Marshal(tm); err == nil {
+				e.TaskMembersJSON = string(b)
+			}
 		}
 		e.DirectModel = classDirectModel(members)
 		if e.Display == "" {
@@ -568,8 +606,9 @@ type classStateRow struct {
 	Removed       bool   `json:"removed,omitempty"`
 	PickerHidden  bool   `json:"pickerHidden,omitempty"`
 	// Modality is the row's (registry.go): "" for chat, "image" for an image
-	// class, so a boot with no brain still knows the image door's classes.
-	Modality string `json:"modality,omitempty"`
+	// class, or "task" for a task class, so a boot with no brain keeps it.
+	Modality        string `json:"modality,omitempty"`
+	TaskMembersJSON string `json:"task_members_json,omitempty"`
 }
 
 type classStateFile struct {
@@ -598,7 +637,7 @@ func (tn *tenant) persistClassRows(rows []registryEntry) {
 		f.Rows = append(f.Rows, classStateRow{Name: e.Name, Display: e.Display, Class: e.Class,
 			ContextWindow: e.ContextWindow, Removed: e.disabledReason != "",
 			PickerHidden: e.pickerHidden, Guidance: e.Guidance, FirstChoice: e.FirstChoice,
-			DirectModel: e.DirectModel, Modality: e.Modality})
+			DirectModel: e.DirectModel, Modality: e.Modality, TaskMembersJSON: e.TaskMembersJSON})
 	}
 	buf, err := json.Marshal(f)
 	if err != nil {
@@ -653,7 +692,7 @@ func (tn *tenant) loadClassRowsState() {
 		}
 		e := registryEntry{Name: r.Name, Type: "class", Class: r.Class, pickerHidden: r.PickerHidden,
 			Display: r.Display, ContextWindow: r.ContextWindow, Guidance: r.Guidance, FirstChoice: r.FirstChoice,
-			DirectModel: r.DirectModel, Modality: r.Modality}
+			DirectModel: r.DirectModel, Modality: r.Modality, TaskMembersJSON: r.TaskMembersJSON}
 		if e.Display == "" {
 			e.Display = e.Name
 		}
