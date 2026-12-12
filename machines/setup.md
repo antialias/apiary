@@ -20,6 +20,11 @@ script is Windows only.
   print the status block (the end of this file) with `"ok": false`. Do not work around a failed
   check.
 - Steps marked **member** need the person who owns the computer: ask them, and wait.
+- Before step 2 the graphics card and most of the system memory must be free: the test picture
+  needs them, and the setup script stops if another program holds the card. If you, the agent,
+  run on a model served from this computer (Ollama, LM Studio, llama.cpp and the like), you are
+  that program: stop now, and ask the member to start this session again on a hosted model.
+  Ask the member to close games and other local model servers before step 2.
 - Two kinds of PowerShell window are used: **elevated** (Run as administrator) for step 2 only,
   and the member's own **ordinary** one for everything else. The connector runs as the member,
   never as an administrator.
