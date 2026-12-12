@@ -55,7 +55,12 @@ type Model struct {
 	Context    int             `json:"context,omitempty"`
 	Accepts    json.RawMessage `json:"accepts,omitempty"`
 	Why        string          `json:"serves_nothing,omitempty"` // why it serves nothing
+	Serving    bool            `json:"-"`                        // the member's serve list names it
 }
+
+// declared says whether the model is declared, so forwarded to and held:
+// it has an id and the member's serve list names it.
+func (m *Model) declared() bool { return m.ID != "" && m.Why == "" && m.Serving }
 
 // Backend is one backend as discovery found it.
 type Backend struct {
@@ -120,6 +125,7 @@ func (d *Discoverer) Discover(ctx context.Context) []*Backend {
 		for _, m := range b.Models {
 			m.Backend = b.Kind
 			d.identify(m)
+			m.Serving = d.cfg.serves(m)
 		}
 		out = append(out, b)
 	}
@@ -633,7 +639,8 @@ func (d *Discoverer) lmstudio(ctx context.Context, b *Backend) error {
 		case named:
 			m.Components = comps
 		default:
-			m.Why = "no digest"
+			// LM Studio's API names no files: the member names them.
+			m.Why = "no digest (LM Studio names no model files; name its .gguf with 'apiary-machine config --model-file \"" + e.ID + "=<path to the .gguf>\"')"
 		}
 		if !b.Chat && m.Why == "" {
 			m.Why = "this LM Studio does not answer /v1/messages"
@@ -708,8 +715,8 @@ func (c *digestCache) file(path string, note func(string)) (string, error) {
 
 // ---- printing ----
 
-func printDiscovery(w io.Writer, backends []*Backend) {
-	serving, nothing := 0, 0
+func printDiscovery(w io.Writer, backends []*Backend, cfg Config) {
+	identified, serving, nothing := 0, 0, 0
 	for _, b := range backends {
 		addr := strings.TrimPrefix(b.URL, "http://")
 		if !b.Up {
@@ -733,8 +740,15 @@ func printDiscovery(w io.Writer, backends []*Backend) {
 				fmt.Fprintf(w, "  %s  serves nothing: %s\n", m.Name, m.Why)
 				continue
 			}
-			serving++
-			fmt.Fprintf(w, "  %s\n", strings.TrimPrefix(m.ID, "machine/"))
+			identified++
+			mark := "serving"
+			if m.declared() {
+				serving++
+			} else {
+				// Quoted: PowerShell splits a bare a,b into two arguments.
+				mark = "not serving (config --serve \"" + strings.Join(append(append([]string(nil), cfg.Serve...), m.Name), ",") + "\" to serve it)"
+			}
+			fmt.Fprintf(w, "  %s  %s\n", strings.TrimPrefix(m.ID, "machine/"), mark)
 			fmt.Fprintf(w, "    model      %s\n", m.Name)
 			fmt.Fprintf(w, "    manifest   sha256:%s\n", m.Digest)
 			for _, c := range m.Components {
@@ -749,7 +763,13 @@ func printDiscovery(w io.Writer, backends []*Backend) {
 			fmt.Fprintf(w, "    serves     %s\n", serves(m))
 		}
 	}
-	fmt.Fprintf(w, "%d %s with an id; %d %s nothing\n", serving, plural(serving, "model", "models"), nothing, plural(nothing, "serves", "serve"))
+	fmt.Fprintf(w, "%d %s with an id, %d serving; %d %s nothing\n", identified, plural(identified, "model", "models"), serving, nothing, plural(nothing, "serves", "serve"))
+	for _, n := range cfg.notFound(backends) {
+		fmt.Fprintf(w, "named but not found: %s\n", n)
+	}
+	if len(cfg.Serve) == 0 {
+		fmt.Fprintln(w, "the serve list is empty: this machine serves nothing until you name models with 'apiary-machine config --serve NAME[,NAME…]'")
+	}
 }
 
 func plural(n int, one, many string) string {

@@ -14238,7 +14238,10 @@ class TestFleetDocument(SizingBase):
     def test_two_renders_a_minute_apart(self):
         # fleet flips only by a rule (a reset passing, a reading going
         # stale), as the routes' checks do; a minute alone moves nothing (64 §2).
+        # Not in an hour's last two minutes: a new hour adds a bucket to the
+        # burn history, which is a rule of its own (it failed at 18:00 UTC).
         t = time.time()
+        t = min(t, t - t % 3600 + 3480)
         with mock.patch.object(ex, "_sizing_fleet_view", return_value=self.view()):
             with mock.patch.object(ex.time, "time", return_value=t):
                 a = ex._preferred_payload(T)

@@ -88,7 +88,7 @@ func TestBackoff(t *testing.T) {
 func TestAttach404BacksOff(t *testing.T) {
 	p := newFakeProxy(t) // the attach answers 404, as a proxy without the machine doors does
 	llama, _ := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
-	_, logs, dir := startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), nil)
+	_, logs, dir := startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"), nil)
 
 	time.Sleep(1200 * time.Millisecond)
 	p.mu.Lock()
@@ -132,7 +132,7 @@ func TestAttach401Refreshes(t *testing.T) {
 	llama, _ := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
 	// The start's refresh was over ten minutes ago when the 401 comes.
 	var later atomic.Int64
-	startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), func(r *Runner) {
+	startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"), func(r *Runner) {
 		r.creds.now = func() time.Time { return time.Now().Add(time.Duration(later.Load())) }
 	})
 	waitFor(t, "the start's refresh", 2*time.Second, func() bool { n, _, _, _ := p.scry.stats(); return n == 1 })
@@ -152,7 +152,7 @@ func TestAttachPoolAndState(t *testing.T) {
 	p.mode = 101
 	p.offered = true
 	llama, lrec := fakeLlama(t, modelFile(t, "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "GGUF fake weights"))
-	r, logs, dir := startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), nil)
+	r, logs, dir := startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "Qwen2.5-7B-Instruct-Q4_K_M.gguf"), nil)
 
 	// slots 1: two idle connections, each upgraded.
 	waitFor(t, "two connections", 3*time.Second, func() bool { return len(p.conns) == 2 })
@@ -292,7 +292,7 @@ func TestEarlyCloseBacksOff(t *testing.T) {
 	p.mode = 101
 	p.closeAfter = true
 	llama, _ := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
-	startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), nil)
+	startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"), nil)
 	time.Sleep(time.Second)
 	// 20, 40, 80, 160, 160 … ms apart, as for a refused attach: about ten.
 	// The bound is loose for a loaded machine; the storm it guards against
@@ -310,7 +310,7 @@ func TestOldConnectionDoesNotEndBackoff(t *testing.T) {
 	p.mode = 101
 	p.keepFirst = 1
 	llama, _ := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
-	startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), func(r *Runner) { r.minUp = 200 * time.Millisecond })
+	startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"), func(r *Runner) { r.minUp = 200 * time.Millisecond })
 	time.Sleep(500 * time.Millisecond)
 	a := p.attachCount()
 	time.Sleep(time.Second)
@@ -328,7 +328,7 @@ func TestConnectionsCapped(t *testing.T) {
 	p := newFakeProxy(t)
 	p.mode = 101
 	llama, lrec := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
-	r, _, _ := startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), nil)
+	r, _, _ := startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"), nil)
 	waitFor(t, "a state post", 2*time.Second, func() bool { return p.stateCount() > 0 })
 	id := p.lastState().Declaration.Models[0].ID
 	peak := 0
@@ -361,7 +361,7 @@ func TestPausedRefusesNewJobs(t *testing.T) {
 	p := newFakeProxy(t)
 	p.mode = 101
 	llama, lrec := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
-	r, _, dir := startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}), nil)
+	r, _, dir := startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"), nil)
 	waitFor(t, "a connection", 2*time.Second, func() bool { return len(p.conns) > 0 })
 	cfg, _ := loadConfig(dir)
 	cfg.Paused = true
@@ -399,7 +399,7 @@ func TestNewModelRebaselinesTheCard(t *testing.T) {
 		}
 		return "", fmt.Errorf("not asked here")
 	}}
-	r, _, _ := startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL}),
+	r, _, _ := startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf"),
 		func(r *Runner) { r.smi = fake; r.discoverEvery = 100 * time.Millisecond })
 	busyNow := func() (bool, string) {
 		r.mu.Lock()
@@ -443,7 +443,7 @@ func TestShutdownWaitsForTheRefresh(t *testing.T) {
 	p.scry.delay = 300 * time.Millisecond
 	p.scry.mu.Unlock()
 	llama, _ := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
-	cfg := onlyBackends(map[string]string{kindLlama: llama.URL})
+	cfg := serving(onlyBackends(map[string]string{kindLlama: llama.URL}), "m-Q8_0.gguf")
 	cfg.Proxy = p.URL
 	cred := p.scry.credential(time.Now().Add(2 * time.Hour))
 	dir := home(t, cfg, &cred)
@@ -486,7 +486,7 @@ func TestStateCarriesHeldModels(t *testing.T) {
 		}
 		return "", fmt.Errorf("not asked here")
 	}}
-	startRunner(t, p, onlyBackends(map[string]string{kindLlama: llama.URL, kindImage: image.URL}),
+	startRunner(t, p, serving(onlyBackends(map[string]string{kindLlama: llama.URL, kindImage: image.URL}), "m-Q8_0.gguf", "qwen-image-2.1"),
 		func(r *Runner) { r.smi = fake; r.stateEvery = time.Hour })
 	waitFor(t, "two models declared", 2*time.Second, func() bool {
 		return p.stateCount() > 0 && len(p.lastState().Declaration.Models) == 2

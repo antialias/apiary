@@ -192,7 +192,7 @@ func (f *Forwarder) SetBackends(backends []*Backend) {
 			continue
 		}
 		for _, m := range b.Models {
-			if m.ID == "" || m.Why != "" {
+			if !m.declared() {
 				continue
 			}
 			t[m.Digest[:12]] = target{model: m, kind: b.Kind, base: b.URL, chat: b.Chat}

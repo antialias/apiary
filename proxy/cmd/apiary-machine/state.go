@@ -66,6 +66,46 @@ type Config struct {
 	// ModelFiles names a model's files where the backend can't say them
 	// (LM Studio, a llama-server projector): the backend's model name to paths.
 	ModelFiles map[string][]string `json:"model_files,omitempty"`
+	// Serve is what the member offers: each a backend's name for a model or
+	// a model's id. Only the models it names are declared; none, nothing is.
+	Serve []string `json:"serve,omitempty"`
+}
+
+// serves says whether the serve list names this model: by the backend's
+// own name for it, or by its id with or without "machine/", ignoring case.
+func (c Config) serves(m *Model) bool {
+	for _, n := range c.Serve {
+		if nameMatches(n, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func nameMatches(n string, m *Model) bool {
+	if strings.EqualFold(n, m.Name) {
+		return true
+	}
+	return m.ID != "" && (strings.EqualFold(n, m.ID) || strings.EqualFold(n, strings.TrimPrefix(m.ID, "machine/")))
+}
+
+// notFound is each name on the serve list that no model found matches.
+func (c Config) notFound(backends []*Backend) []string {
+	var out []string
+	for _, n := range c.Serve {
+		found := false
+		for _, b := range backends {
+			for _, m := range b.Models {
+				if nameMatches(n, m) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func (c Config) proxy() string {

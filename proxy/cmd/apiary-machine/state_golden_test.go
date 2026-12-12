@@ -23,7 +23,8 @@ func TestStateBodyGolden(t *testing.T) {
 		{"gemma-3-4b-vision", []string{"--ctx-size", "32768", "--model", small, "--mmproj", proj}},
 		{"from-the-hub", []string{"--hf-repo", "example/model-GGUF:Q4_K_M"}},
 	})
-	bs := discoverOnly(t, onlyBackends(map[string]string{kindImage: image.URL, kindLlama: llama.URL}))
+	bs := discoverOnly(t, serving(onlyBackends(map[string]string{kindImage: image.URL, kindLlama: llama.URL}),
+		"qwen-image-2.1", "gemma-3-12b-it", "gemma-3-4b-vision", "from-the-hub"))
 	// declarationLocked's rule: a model with no id is not declared.
 	var models []*Model
 	for _, b := range bs {
@@ -31,7 +32,7 @@ func TestStateBodyGolden(t *testing.T) {
 			continue
 		}
 		for _, m := range b.Models {
-			if m.ID != "" && m.Why == "" {
+			if m.declared() {
 				models = append(models, m)
 			}
 		}

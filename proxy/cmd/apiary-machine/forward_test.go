@@ -36,6 +36,7 @@ func newForwarding(t *testing.T) *forwarding {
 	cs, conns := fakeComfyUI(t)
 	// The Ollama does not answer /v1/messages here: declared, never chat.
 	cfg := onlyBackends(map[string]string{kindLlama: ls.URL, kindOllama: olls.URL, kindImage: is.URL})
+	cfg.Serve = []string{"Qwen2.5-7B-Instruct-Q4_K_M.gguf", "llama3.1:8b", "qwen-image-2.1"}
 	bs := discoverOnly(t, cfg)
 	for _, b := range bs {
 		if b.Kind == kindOllama {
@@ -319,7 +320,7 @@ func TestForwardNoRedirects(t *testing.T) {
 	}))
 	f := newForwarder(nil)
 	f.SetBackends([]*Backend{{Kind: kindLlama, URL: back.URL, Up: true, Chat: true,
-		Models: []*Model{{ID: "machine/m-0123456789ab", Name: "m", Kind: "chat", Digest: "0123456789ab" + strings.Repeat("0", 52)}}}})
+		Models: []*Model{{ID: "machine/m-0123456789ab", Name: "m", Kind: "chat", Serving: true, Digest: "0123456789ab" + strings.Repeat("0", 52)}}}})
 	req := httptest.NewRequest("GET", "/models", nil)
 	req.Header.Set("X-Apiary-Model", "machine/m-0123456789ab")
 	w := httptest.NewRecorder()
@@ -410,7 +411,7 @@ func TestAdmissionReservesTheSlot(t *testing.T) {
 	f.slots = func() int { return 1 }
 	dg := strings.Repeat("ab", 32)
 	f.SetBackends([]*Backend{{Kind: kindLlama, URL: slow.URL, Up: true, Chat: true,
-		Models: []*Model{{ID: "machine/m-" + dg[:12], Name: "m", Kind: "chat", Digest: dg}}}})
+		Models: []*Model{{ID: "machine/m-" + dg[:12], Name: "m", Kind: "chat", Serving: true, Digest: dg}}}})
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	var wg sync.WaitGroup

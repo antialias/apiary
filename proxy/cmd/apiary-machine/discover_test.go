@@ -15,10 +15,10 @@ var update = flag.Bool("update", false, "rewrite the discover goldens")
 
 // golden compares discover's output, with the fake's port made PORT, to
 // testdata/<name>.golden.
-func golden(t *testing.T, name string, backends []*Backend, urls ...string) {
+func golden(t *testing.T, name string, cfg Config, backends []*Backend, urls ...string) {
 	t.Helper()
 	var buf bytes.Buffer
-	printDiscovery(&buf, backends)
+	printDiscovery(&buf, backends, cfg)
 	got := buf.String()
 	for _, u := range urls {
 		got = strings.ReplaceAll(got, strings.TrimPrefix(u, "http://"), "127.0.0.1:PORT")
@@ -47,8 +47,11 @@ func discoverOnly(t *testing.T, cfg Config) []*Backend {
 func TestDiscoverLlamaServer(t *testing.T) {
 	gguf := modelFile(t, "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "GGUF fake weights")
 	s, _ := fakeLlama(t, gguf)
-	bs := discoverOnly(t, onlyBackends(map[string]string{kindLlama: s.URL}))
-	golden(t, "discover_llama-server", bs, s.URL)
+	// Named as llama-server names it, in another case.
+	cfg := onlyBackends(map[string]string{kindLlama: s.URL})
+	cfg.Serve = []string{"qwen2.5-7b-instruct-q4_k_m.gguf"}
+	bs := discoverOnly(t, cfg)
+	golden(t, "discover_llama-server", cfg, bs, s.URL)
 	m := bs[0].Models[0]
 	if want := manifestDigest([]string{sha256Hex([]byte("GGUF fake weights"))}, ""); m.Digest != want {
 		t.Errorf("digest %s, want %s", m.Digest, want)
@@ -67,8 +70,12 @@ func TestDiscoverLlamaRouter(t *testing.T) {
 		{"gemma-3-4b-vision", []string{"--jinja", "--model", small, "--mmproj", proj}},
 		{"from-the-hub", []string{"--hf-repo", "example/model-GGUF:Q4_K_M", "--ctx-size", "8192"}},
 	})
-	bs := discoverOnly(t, onlyBackends(map[string]string{kindLlama: s.URL}))
-	golden(t, "discover_llama-router", bs, s.URL)
+	// One served, one not, one named that has no digest, one named that
+	// is not there.
+	cfg := onlyBackends(map[string]string{kindLlama: s.URL})
+	cfg.Serve = []string{"gemma-3-12b-it", "from-the-hub", "not-pulled-yet"}
+	bs := discoverOnly(t, cfg)
+	golden(t, "discover_llama-router", cfg, bs, s.URL)
 	ms := bs[0].Models
 	if len(ms) != 3 || !bs[0].Chat {
 		t.Fatalf("models %d, chat %v", len(ms), bs[0].Chat)
@@ -95,8 +102,10 @@ func TestDiscoverLlamaRouter(t *testing.T) {
 func TestDiscoverLlamaRouterOfOne(t *testing.T) {
 	gguf := modelFile(t, "qwen3-8b-Q5_K_M.gguf", "router of one")
 	s, _ := fakeLlamaRouter(t, []routerEntry{{"qwen3-8b", []string{"--model", gguf, "--ctx-size", "32768"}}})
-	bs := discoverOnly(t, onlyBackends(map[string]string{kindLlama: s.URL}))
-	golden(t, "discover_llama-router-one", bs, s.URL)
+	// Nothing named: found, and not served.
+	cfg := onlyBackends(map[string]string{kindLlama: s.URL})
+	bs := discoverOnly(t, cfg)
+	golden(t, "discover_llama-router-one", cfg, bs, s.URL)
 	m := bs[0].Models[0]
 	if m.ID == "" || m.Context != 32768 || m.Quant != "Q5_K_M" || m.Components[0].Name != "qwen3-8b-Q5_K_M.gguf" {
 		t.Errorf("model %+v", m)
@@ -140,8 +149,11 @@ func TestParseRouterArgs(t *testing.T) {
 
 func TestDiscoverOllama(t *testing.T) {
 	s, _ := fakeOllama(t)
-	bs := discoverOnly(t, onlyBackends(map[string]string{kindOllama: s.URL}))
-	golden(t, "discover_ollama", bs, s.URL)
+	// Ollama's name, with its colon, in another case.
+	cfg := onlyBackends(map[string]string{kindOllama: s.URL})
+	cfg.Serve = []string{"LLAMA3.1:8B"}
+	bs := discoverOnly(t, cfg)
+	golden(t, "discover_ollama", cfg, bs, s.URL)
 	m := bs[0].Models[0]
 	if m.Components[0].SHA256 != ollamaBlob || m.Context != 8192 || m.ID == "" {
 		t.Errorf("model %+v", m)
@@ -156,8 +168,9 @@ func TestDiscoverLMStudio(t *testing.T) {
 	weights := modelFile(t, "qwen2.5-7b-instruct-q4_k_m.gguf", "lm studio weights")
 	cfg := onlyBackends(map[string]string{kindLMStudio: s.URL})
 	cfg.ModelFiles = map[string][]string{"qwen2.5-7b-instruct": {weights}}
+	cfg.Serve = []string{"qwen2.5-7b-instruct-ff78659baab8"} // the id as discover prints it
 	bs := discoverOnly(t, cfg)
-	golden(t, "discover_lmstudio", bs, s.URL)
+	golden(t, "discover_lmstudio", cfg, bs, s.URL)
 
 	// An LM Studio without /v1/messages serves nothing, digest or not.
 	s2, _ := fakeLMStudio(t, false)
@@ -170,8 +183,10 @@ func TestDiscoverLMStudio(t *testing.T) {
 
 func TestDiscoverImageHost(t *testing.T) {
 	s, f := fakeImageHost(t)
-	bs := discoverOnly(t, onlyBackends(map[string]string{kindImage: s.URL}))
-	golden(t, "discover_image-host", bs, s.URL)
+	cfg := onlyBackends(map[string]string{kindImage: s.URL})
+	cfg.Serve = []string{"MACHINE/qwen-image-2.1-74ac8c3780e4"} // the full id
+	bs := discoverOnly(t, cfg)
+	golden(t, "discover_image-host", cfg, bs, s.URL)
 	m := bs[0].Models[0]
 	var comps []string
 	for _, d := range imageFiles {
@@ -185,8 +200,9 @@ func TestDiscoverImageHost(t *testing.T) {
 	f.mu.Lock()
 	f.digests = false
 	f.mu.Unlock()
-	bs = discoverOnly(t, onlyBackends(map[string]string{kindImage: s.URL}))
-	golden(t, "discover_image-host_nodigest", bs, s.URL)
+	cfg.Serve = []string{"qwen-image-2.1"}
+	bs = discoverOnly(t, cfg)
+	golden(t, "discover_image-host_nodigest", cfg, bs, s.URL)
 }
 
 func TestDiscoverNothingRunning(t *testing.T) {

@@ -339,7 +339,7 @@ func busyOf(cfg Config, now time.Time, backends []*Backend, cardBusy bool) (bool
 			why = "card"
 		}
 		for _, m := range b.Models {
-			if m.ID == "" || m.Why != "" {
+			if !m.declared() {
 				continue
 			}
 			if why == "" {

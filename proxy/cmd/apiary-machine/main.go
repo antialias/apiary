@@ -1,6 +1,7 @@
 // Command apiary-machine is the connector a member runs on a computer that
 // serves models to Apiary: it finds the model
-// servers already running on the machine's loopback, declares them, keeps a
+// servers already running on the machine's loopback, declares the models its
+// member names in the serve list (none until they name one), keeps a
 // few outbound connections open to the switch proxy so the proxy can send it
 // jobs, forwards only the declared models' routes, signs a statement of each
 // job, and says when the machine is busy. Standard library only; no build tag:
@@ -8,11 +9,11 @@
 // windows/arm64, darwin/arm64, linux/amd64 and linux/arm64.
 //
 //	apiary-machine enrol --name NAME     sign the machine in (device flow, kind machine)
-//	apiary-machine discover              what it would declare, with model ids
+//	apiary-machine discover              what it finds, with model ids, and what it serves
 //	apiary-machine run                   serve, in the foreground
 //	apiary-machine status                what the running connector says
 //	apiary-machine pause | resume        say busy (paused), or stop saying it
-//	apiary-machine config [flags]        hours, GPU-busy threshold, slots, backends
+//	apiary-machine config [flags]        hours, GPU-busy threshold, slots, backends, serve list
 //	apiary-machine service install|remove|restart
 //	apiary-machine version
 package main
@@ -58,12 +59,13 @@ func userAgent() string { return "apiary-machine/" + version }
 const usage = `apiary-machine: serve this computer's models to Apiary
 
   enrol --name NAME [--proxy URL]   sign this machine in (approve it at apiary.wtf/devices)
-  discover                          list the backends and models it would declare
+  discover                          list the backends and models, and which it serves
   run                               serve, in the foreground
   status                            what the running connector says
   pause | resume                    say busy (paused) | stop saying it
   config [--hours 22-08|always] [--gpu-busy-mb N] [--slots N] [--proxy URL]
          [--backend KIND=URL|off|default] [--model-file NAME=PATH[,PATH]]
+         [--serve NAME[,NAME…]|none]
   service install | remove | restart
   version
 `
@@ -213,7 +215,7 @@ func cmdDiscover(args []string, out, errw io.Writer) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 	d := newDiscoverer(dir, cfg, func(s string) { fmt.Fprintln(errw, s) })
-	printDiscovery(out, d.Discover(ctx))
+	printDiscovery(out, d.Discover(ctx), cfg)
 	return nil
 }
 
@@ -363,6 +365,11 @@ func statusLines(cfg Config, cred Credential, st Status, running bool, now time.
 	}
 	lines := []string{strings.Join(parts, "; ")}
 	lines = append(lines, fmt.Sprintf("machine: %s (%s) in %s; %d %s declared", cred.Name, cred.DeviceID, orDash(cred.Tenant), st.Models, plural(st.Models, "model", "models")))
+	serveLine := "serve: " + serveText(cfg)
+	if running && len(st.NotFound) > 0 {
+		serveLine += "; named but not found: " + strings.Join(st.NotFound, ", ")
+	}
+	lines = append(lines, serveLine)
 	switch {
 	case st.Offered == nil:
 		lines = append(lines, "offered: unknown (the proxy has not said)")
@@ -442,6 +449,7 @@ func cmdConfig(args []string, out io.Writer) error {
 	gpu := fs.String("gpu-busy-mb", "", "")
 	slots := fs.String("slots", "", "")
 	proxy := fs.String("proxy", "", "")
+	serve := fs.String("serve", "", "")
 	var backends, files multiFlag
 	fs.Var(&backends, "backend", "")
 	fs.Var(&files, "model-file", "")
@@ -488,6 +496,15 @@ func cmdConfig(args []string, out io.Writer) error {
 			return usageError{err.Error()}
 		}
 		cfg.Proxy, changed = p, true
+	}
+	serveChanged := false
+	fs.Visit(func(f *flag.Flag) { serveChanged = serveChanged || f.Name == "serve" })
+	if serveChanged {
+		list, err := parseServe(*serve)
+		if err != nil {
+			return err
+		}
+		cfg.Serve, changed = list, true
 	}
 	for _, b := range backends {
 		kind, addr, ok := strings.Cut(b, "=")
@@ -539,7 +556,39 @@ func cmdConfig(args []string, out io.Writer) error {
 		}
 	}
 	printConfig(out, cfg)
+	if serveChanged {
+		fmt.Fprintln(out, "a running connector declares the new list within a minute, at its next look at the backends; 'apiary-machine discover' shows what each name matches")
+	}
 	return nil
+}
+
+// parseServe reads --serve: names or ids, comma-separated, or none.
+func parseServe(v string) ([]string, error) {
+	if strings.EqualFold(strings.TrimSpace(v), "none") {
+		return nil, nil
+	}
+	var list []string
+	seen := map[string]bool{}
+	for _, n := range strings.Split(v, ",") {
+		n = strings.TrimSpace(n)
+		if n == "" || seen[strings.ToLower(n)] {
+			continue
+		}
+		seen[strings.ToLower(n)] = true
+		list = append(list, n)
+	}
+	if len(list) == 0 {
+		return nil, usageError{"--serve wants NAME[,NAME…] (a model's name as 'apiary-machine discover' prints it, or its id), or none"}
+	}
+	return list, nil
+}
+
+// serveText is the serve list as config and status print it.
+func serveText(cfg Config) string {
+	if len(cfg.Serve) == 0 {
+		return "none (this machine serves nothing until you name models with 'apiary-machine config --serve NAME[,NAME…]')"
+	}
+	return strings.Join(cfg.Serve, ", ")
 }
 
 func printConfig(out io.Writer, cfg Config) {
@@ -561,6 +610,7 @@ func printConfig(out io.Writer, cfg Config) {
 	for _, name := range sortedKeys(cfg.ModelFiles) {
 		fmt.Fprintf(out, "model-file %s: %s\n", name, strings.Join(cfg.ModelFiles[name], ", "))
 	}
+	fmt.Fprintf(out, "serve: %s\n", serveText(cfg))
 }
 
 // ---- service ----

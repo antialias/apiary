@@ -82,6 +82,7 @@ type Status struct {
 	Served     int64             `json:"served"`
 	Offered    *bool             `json:"offered,omitempty"`
 	Models     int               `json:"models"`
+	NotFound   []string          `json:"not_found,omitempty"` // names on the serve list no backend has
 	StateError string            `json:"state_error,omitempty"`
 	TokenError string            `json:"token_error,omitempty"`
 }
@@ -595,7 +596,7 @@ func countModels(backends []*Backend) int {
 			continue
 		}
 		for _, m := range b.Models {
-			if m.ID != "" && m.Why == "" {
+			if m.declared() {
 				n++
 			}
 		}
@@ -641,7 +642,7 @@ func (r *Runner) declarationLocked() Declaration {
 		}
 		for _, m := range b.Models {
 			// A model with no id serves nothing, and is not declared.
-			if m.ID != "" && m.Why == "" {
+			if m.declared() {
 				models = append(models, m)
 			}
 		}
@@ -723,27 +724,38 @@ func (r *Runner) discover(ctx context.Context) {
 	gpus := r.smi.gpus(ctx)
 	r.fwd.SetBackends(backends)
 	r.mu.Lock()
-	before := describe(r.backends)
+	before := describe(r.backends) + notFoundText(r.cfg.notFound(r.backends))
 	r.backends, r.gpus = backends, gpus
 	r.backendsGen++
-	if now := describe(backends); now != before {
+	if now := describe(backends) + notFoundText(r.cfg.notFound(backends)); now != before {
 		r.logf("%s", now)
 	}
 	r.discovering, r.lastDiscover = false, time.Now()
 	r.mu.Unlock()
 }
 
+func notFoundText(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return "; named but not found: " + strings.Join(names, ", ")
+}
+
 // describe is one line of what is declared, for the log.
 func describe(backends []*Backend) string {
 	var ids, nothing []string
+	unlisted := 0
 	for _, b := range backends {
 		if !b.Up {
 			continue
 		}
 		for _, m := range b.Models {
-			if m.ID != "" && m.Why == "" {
+			switch {
+			case m.declared():
 				ids = append(ids, strings.TrimPrefix(m.ID, "machine/"))
-			} else {
+			case m.ID != "" && m.Why == "":
+				unlisted++
+			default:
 				nothing = append(nothing, m.Name)
 			}
 		}
@@ -751,6 +763,9 @@ func describe(backends []*Backend) string {
 	s := fmt.Sprintf("declared %d %s", len(ids), plural(len(ids), "model", "models"))
 	if len(ids) > 0 {
 		s += ": " + strings.Join(ids, ", ")
+	}
+	if unlisted > 0 {
+		s += fmt.Sprintf("; %d not on the serve list", unlisted)
 	}
 	if len(nothing) > 0 {
 		s += fmt.Sprintf("; %d %s nothing (%s)", len(nothing), plural(len(nothing), "serves", "serve"), strings.Join(nothing, ", "))
@@ -790,7 +805,7 @@ func (r *Runner) checkBusy(ctx context.Context) {
 			skip[b.ComfyPID] = true
 		}
 		for _, m := range b.Models {
-			if b.Up && m.Kind == "chat" && m.ID != "" {
+			if b.Up && m.Kind == "chat" && m.declared() {
 				text = true
 			}
 		}
@@ -855,7 +870,7 @@ func (r *Runner) writeStatus() {
 		Attached: len(r.conns) > 0, Connections: len(r.conns), AttachError: r.attachErr,
 		Busy: r.busy, Reason: r.reason, Held: r.held, InFlight: r.fwd.InFlight(),
 		Served: r.served0 + r.fwd.served.Load(), Offered: r.offered,
-		Models: countModels(r.backends), StateError: r.stateErr, TokenError: r.tokenErr,
+		Models: countModels(r.backends), NotFound: r.cfg.notFound(r.backends), StateError: r.stateErr, TokenError: r.tokenErr,
 	}
 	r.mu.Unlock()
 	_ = writeJSON(statusPath(r.dir), st)
@@ -939,7 +954,7 @@ func declaredSig(backends []*Backend) string {
 	for _, be := range backends {
 		b.WriteString(be.Kind + " " + be.URL)
 		for _, m := range be.Models {
-			if m.ID != "" && m.Why == "" {
+			if m.declared() {
 				b.WriteString(" " + m.ID)
 			}
 		}

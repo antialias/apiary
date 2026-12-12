@@ -85,9 +85,9 @@ func TestHours(t *testing.T) {
 }
 
 func TestBusy(t *testing.T) {
-	chat := &Backend{Kind: kindLlama, Up: true, Chat: true, Models: []*Model{{ID: "machine/m-0123456789ab", Kind: "chat"}}}
+	chat := &Backend{Kind: kindLlama, Up: true, Chat: true, Models: []*Model{{ID: "machine/m-0123456789ab", Kind: "chat", Serving: true}}}
 	image := func(busy string, ok bool) *Backend {
-		return &Backend{Kind: kindImage, Up: true, OK: ok, Busy: busy, Models: []*Model{{ID: "machine/q-0123456789ab", Kind: "image"}}}
+		return &Backend{Kind: kindImage, Up: true, OK: ok, Busy: busy, Models: []*Model{{ID: "machine/q-0123456789ab", Kind: "image", Serving: true}}}
 	}
 	noon := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
 	cases := []struct {

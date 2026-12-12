@@ -632,6 +632,12 @@ func home(t *testing.T, cfg Config, cred *Credential) string {
 	return dir
 }
 
+// serving is cfg with these names on its serve list.
+func serving(cfg Config, names ...string) Config {
+	cfg.Serve = names
+	return cfg
+}
+
 // onlyBackends is a config with just these kinds on, at these URLs.
 func onlyBackends(urls map[string]string) Config {
 	c := Config{Backends: map[string]string{}}

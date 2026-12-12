@@ -2,7 +2,8 @@
 
 A member runs `apiary-machine` on a computer whose GPU serves models to Apiary.
 It finds the model servers already running
-on the machine's loopback, declares the models it can name by digest, keeps a
+on the machine's loopback, declares the models its member chooses to serve
+(and it can name by digest), keeps a
 few outbound connections open to the switch proxy so the proxy can send it
 jobs, forwards only those models' routes, signs a statement of each job, and
 says when the machine is busy. Standard library only, no build tag (the same in
@@ -25,11 +26,11 @@ and the connector backs off: inert.
 | Command | What it does |
 |---|---|
 | `enrol --name NAME [--proxy URL]` | the device flow with `kind: machine`; writes the credential and a new Ed25519 receipt key; prints `enrolled: NAME (dev_…) in ten_…` |
-| `discover` | the backends it finds and each model's id, manifest and components; a model it can't name by digest is listed as `serves nothing: no digest (why)` |
+| `discover` | the backends it finds and each model's id, manifest and components, every model marked `serving` or `not serving (config --serve … to serve it)`; a model it can't name by digest is listed as `serves nothing: no digest (why)`; then `named but not found: NAME` for each name on the serve list that no backend has |
 | `run [--service]` | serves in the foreground; `--service` logs to `apiary-machine.log` in the state folder, set aside as `apiary-machine.log.1` when it is over 10 MB at start |
-| `status` | `service: running; attached; busy: no; served: 0; token: refreshed …; sign-in lapses … if off`, then the machine, `offered:` and the rules |
+| `status` | `service: running; attached; busy: no; served: 0; token: refreshed …; sign-in lapses … if off`, then the machine, `serve:` (the list, any `named but not found`, or `none (this machine serves nothing until you name models …)`), `offered:` and the rules |
 | `pause`, `resume` | take no new job (`paused`), or take them again; a job already running when the member pauses finishes, and `status` says `busy: paused (1 job finishing)` |
-| `config` | `--hours 22-08` (or `always`), `--gpu-busy-mb 2000`, `--slots 1` (1 to 4), `--backend KIND=URL\|off\|default`, `--model-file NAME=PATH[,PATH]`, `--proxy URL` (`https://`, or `http://` on loopback only; kept as its origin); with no flags prints the config |
+| `config` | `--hours 22-08` (or `always`), `--gpu-busy-mb 2000`, `--slots 1` (1 to 4), `--backend KIND=URL\|off\|default`, `--model-file NAME=PATH[,PATH]`, `--serve NAME[,NAME…]\|none`, `--proxy URL` (`https://`, or `http://` on loopback only; kept as its origin); with no flags prints the config |
 | `service install\|remove\|restart` | Windows: a scheduled task at logon (no time limit); macOS: the launchd agent `wtf.apiary.machine`; Linux: the user unit `apiary-machine.service`. Install copies the program to `bin/` in the state folder and runs it from there, so the service does not depend on the download (on Windows the running task is ended first) |
 | `version` | `apiary-machine VERSION GOOS/GOARCH` |
 
@@ -56,6 +57,31 @@ chose): the installer makes the folder and gives the service account and the
 administrators exactly what they need, inheritance removed, and keeps
 anything else (the service's own logs) outside it. `APIARY_MACHINE_ACCESS`
 takes no other value.
+
+## Choosing what the machine serves
+
+The connector finds every model its backends have, but declares only the
+ones its member names, and none until they name one:
+
+    apiary-machine discover
+    apiary-machine config --serve "llama3.1:8b,qwen-image-2.1"
+
+Quote the list: PowerShell splits a bare `a,b` into two arguments. `--serve` replaces the list (`config` prints it as `serve:`); `--serve none`
+empties it. A name is the backend's own name for the model, as `discover`
+prints it on its `model` line (Ollama's `llama3.1:8b`, llama-server's
+`Qwen2.5-7B-Instruct-Q4_K_M.gguf`, LM Studio's `qwen2.5-7b-instruct`, the image
+host's `qwen-image-2.1`), or the model's id, with or without `machine/`
+(`llama3.1-8b-094e04385aa3`), in any case. A name follows whatever the backend
+serves under it, so a model pulled or rebuilt anew is still served; an id
+names exactly those files, and stops matching when they change. A model not
+on the list is not declared, not forwarded to and never held: to the proxy it
+is not there. A name no backend has is reported (`named but not found`) and
+waits until one has it.
+
+With an empty list the connector still attaches and posts its state, with no
+models declared (busy, `backend`). A running connector reads the list as it
+reads its other settings: the change is declared within a minute, at its
+next look at the backends, with no restart.
 
 ## Backends and model ids
 
@@ -177,7 +203,7 @@ every change and every 30 s:
      "held": {"<model id>": "card"|"paused"|"hours"|"backend", …}, "in_flight": n}
 
 `receipt_key` is base64url of the raw 32-byte Ed25519 public key. Only models
-with an id are declared. The reply may carry `{"offered": bool}`, which
+with an id that the serve list names are declared. The reply may carry `{"offered": bool}`, which
 `status` shows.
 
 **Busy and held**, in order: `paused`; `hours` (outside the serving hours);
