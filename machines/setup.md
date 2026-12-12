@@ -256,9 +256,11 @@ than step 7's.
 
 ## 9. Offer to the pool (member)
 
-Offering the machine to other members is the member's choice, made in Apiary's web pages,
-signed in: the connector has no command for it. Ask the member whether to offer it, and if
-yes, to turn it on there.
+Offering the machine to other members is the member's choice, made signed in at
+https://apiary.wtf/sources: the machine's row there has a switch, **Offer to the pool**. The
+connector has no command for it. Ask the member whether to offer it, and if yes, to turn the
+switch on. Other members then see the machine's name, that it is the member's, its card and
+whether it is busy, and their requests in classes that take the pool can reach it.
 
 ```powershell
 .\apiary-machine.exe status
@@ -277,8 +279,9 @@ own or, when offered, another member's.
 ```
 
 **Expect:** the first line's `served:` is 1 or more once a job has come. While one runs, `busy`
-reads the job's state and the image host's log shows it. If no job has come by the end of the
-session, record `served` as it stands; that is not a failure.
+reads the job's state and the image host's log shows it. Each job served for another member
+leaves a receipt the member sees at https://apiary.wtf/pool. If no job has come by the end of
+the session, record `served` as it stands; that is not a failure.
 
 ## 11. Busy rules (member)
 
