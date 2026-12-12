@@ -1,6 +1,6 @@
 """The Google Gemini API driver (shared): an `api` account the brain never
 polls for balance; its key is dispensed to the proxy for Gemini chat models
-(and Nano Banana 2.1 images in the household edition)."""
+(and Nano Banana 3 images in the household edition)."""
 import json
 import os
 import urllib.request
@@ -9,7 +9,7 @@ import claude_usage_exporter as core
 from providers import keyring
 
 
-# Google's Gemini API (Gemini 4 chat models, plus Nano Banana 2.1 images in the
+# Google's Gemini API (Gemini 4 chat models, plus Nano Banana 3 images in the
 # household edition): an `api` account the brain polls nothing from. Each
 # account is a named key on the keyring (enabled while the tenant's keys file
 # holds one), pasted on the auth surface. Google publishes no balance or credit
@@ -84,10 +84,10 @@ KEYS = keyring.register(
     what="models",
     api_pot=GOOGLE_POT,
     ledger={"unit": "usd", "tables": ()},
-    # Non-chat Google model: Nano Banana 2.1 serves image requests (household
+    # Non-chat Google model: Nano Banana 3 serves image requests (household
     # image door). Every other Google model defaults to chat.
-    modality={"gemini-nano-banana-2.1": "image"},
+    modality={"gemini-nano-banana-3": "image"},
     # The prepaid notices (notices.py): AI Studio's billing page, where Prepay
     # credits are bought.
-    name="Google", serves="Gemini chat models and Nano Banana 2.1 images",
+    name="Google", serves="Gemini chat models and Nano Banana 3 images",
     billing="https://aistudio.google.com/billing")

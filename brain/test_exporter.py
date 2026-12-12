@@ -20691,7 +20691,7 @@ class TestGoogleChatDriver(unittest.TestCase):
         self.assertEqual(ex._money_pot("google"), "balance")
         for m in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"):
             self.assertEqual(ex._model_modality("google", m), "chat")
-        self.assertEqual(ex._model_modality("google", "gemini-nano-banana-2.1"), "image")
+        self.assertEqual(ex._model_modality("google", "gemini-nano-banana-3"), "image")
         cfg = [{
             "class": "gemini",
             "display": "Gemini",
