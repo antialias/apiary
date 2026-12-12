@@ -1050,10 +1050,15 @@ func (p acctPick) tier() int {
 	return t
 }
 
+// lentAccount reports an account another tenant lends this one; nothing is
+// lent in the shared edition. A route tries the tenant's own accounts before
+// any lent one of the same tier, the incumbent included.
+var lentAccount = func(string) bool { return false }
+
 // rankRouteAccounts judges every account of a route and orders the ones whose
 // check is not `no`: included before paid, a throttled account after the
-// unthrottled ones of its funding (it deranks, §2.3), the incumbent first
-// within its tier, then included accounts under the hard line, by least used,
+// unthrottled ones of its funding (it deranks, §2.3), the tenant's own before
+// a lent one (lentAccount), the incumbent first within its tier, then included accounts under the hard line, by least used,
 // with an unknown use after every known one (it is not 0), and paid accounts
 // in pay_order. The rest come back as refused, soonest back first. req is the
 // request the dial is for (zero: none known, the brain's own check).
@@ -1077,6 +1082,9 @@ func (tn *tenant) rankRouteAccounts(routeID, model string, req checkRequest, inc
 		x, y := ok[i], ok[j]
 		if x.tier() != y.tier() {
 			return x.tier() < y.tier()
+		}
+		if lx, ly := lentAccount(x.account), lentAccount(y.account); lx != ly {
+			return ly
 		}
 		if (x.account == incumbent) != (y.account == incumbent) {
 			return x.account == incumbent

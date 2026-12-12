@@ -1,6 +1,6 @@
 # Privacy
 
-*For members of the hive at apiary.wtf. Plain words, no fine print. Last changed 2026-12-06.*
+*For members of the hive at apiary.wtf. Plain words, no fine print. Last changed 2026-12-12.*
 
 Apiary sits between your coding agent and your AI accounts. Everything your
 agent sends flies through it. So you deserve a straight answer to two
@@ -46,6 +46,36 @@ never what they did. If your provider says no, Apiary notes what kind of no
 Don't just take this page's word for it: the rules that keep your words out
 are in [Apiary's public code](https://github.com/antialias/apiary).
 
+## If you use the pool
+
+Members can share their own computers' graphics cards: a member offers a
+machine to the pool on their Sources page, and another member lets a class
+draw on the pool on their Classes page. Both have to say yes. Then:
+
+- **The machine's owner can see what you send it.** A pooled request is
+  served on another member's computer, so your prompt and the reply (the
+  words, or the picture) pass through a machine they control. The program
+  Apiary gives them doesn't write it down, but the model server it hands
+  your request to is theirs, and so is the computer: either could keep it,
+  and Apiary can't stop that. Turn Pool on
+  only for classes whose requests you're happy for other members to see.
+- **Offering a machine shows it to every member.** Its name, that it's
+  yours (your name), its graphics card and whether it's busy are shown to
+  every member, whether or not they use the pool.
+- **Each job leaves a receipt.** It says when the job started and ended,
+  which machine served it, which member's machine it was and which member
+  asked, the class and model, how it ended, and how much work it took
+  (pictures, pixels, steps, tokens, time; the card's time and energy if the
+  machine reported them, each marked with who measured it). It also keeps a
+  fingerprint of the request and of the reply, and the machine's signed
+  statement of the same. A fingerprint can't be turned back into the words
+  or the picture. No receipt holds the request or the reply itself.
+- **Both sides see the receipt.** The member who served and the member who
+  asked each see it on their Pool page, with the other's name. The operator
+  sees every receipt.
+- **Your own machine serving you** leaves a receipt too, which counts on
+  neither side of the pool.
+
 ## Everything Apiary keeps, and why
 
 | What | Why | For how long |
@@ -54,6 +84,8 @@ are in [Apiary's public code](https://github.com/antialias/apiary).
 | Your passkeys: the public half, and the name your browser gave each | So you can sign in | While you're a member |
 | Your signed-in sessions, scrambled | So you stay signed in | 30 days |
 | Each machine's name (usually its hostname) and when it last checked in | So you can see your machines and cut one off | While you're a member |
+| For a computer that serves models: the models it offers; its system (like "linux amd64"); its graphics cards' names, memory and driver version; the version of the program Apiary gives it; how many jobs it takes at once and how many it has in flight; when it last served; whether it's there or busy and why; whether it's offered to the pool; and the key it signs receipts with | To send requests to it, and so you can see it | While you're a member |
+| Receipts of jobs machines served (see "If you use the pool") | So each side can see what it served and drew | For good, for now |
 | Your AI accounts' keys and sign-ins, locked | To send your requests | Until you disconnect that account |
 | What each provider says about your account: its email, plan, limits and usage | To pick an account with room to spare | Until you disconnect that account |
 | Who changed your settings, what changed, and when | So nothing changes behind your back | While you're a member |
@@ -89,10 +121,12 @@ There's no button yet. Ask the operator, and right away:
 
 - your AI accounts' keys, and everything about those accounts, are deleted;
 - your sign-ins and passkeys are deleted;
-- your name, your email and your machines' names are wiped.
+- your name, your email and your machines' names are wiped;
+- your machines are forgotten, and stop serving anyone.
 
 What stays is a note that you were a member, under the name the operator gave
-your invite. The rest fades on its own: trip logs within 30 days, logs and
+your invite, and the receipts of pool jobs, which name members and machines by
+an id, not a name. The rest fades on its own: trip logs within 30 days, logs and
 charts within 90, database backups within 14.
 
 ## On the waitlist?

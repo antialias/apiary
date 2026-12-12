@@ -591,3 +591,20 @@ func TestUnavailableNeverStatesAPassedTime(t *testing.T) {
 		}
 	}
 }
+
+// A lent account waits behind the tenant's own of its tier, even as the incumbent.
+func TestOwnAccountBeforeLentOne(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	r7 := now.Add(48 * time.Hour)
+	availWorld(t, nil, map[string]acctStanding{
+		"lent": standingAt("anthropic", now, map[string]checkWindow{"seven_day": week(10, r7)}, ""),
+		"mine": standingAt("anthropic", now, map[string]checkWindow{"seven_day": week(50, r7)}, ""),
+	})
+	was := lentAccount
+	lentAccount = func(a string) bool { return a == "lent" }
+	t.Cleanup(func() { lentAccount = was })
+	ok, _ := lan.rankRouteAccounts("lane:opus", "", checkRequest{}, "lent", []string{"lent", "mine"}, nil, now)
+	if renderPicks(ok) != "mine:included, lent:included" {
+		t.Fatalf("ranked %s, want the tenant's own before the lent incumbent", renderPicks(ok))
+	}
+}
