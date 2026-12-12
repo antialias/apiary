@@ -975,6 +975,15 @@ func (tn *tenant) routeCheckOn(routeID, account, model string, req checkRequest,
 	return tn.policyCheckOn(routeID, r.routePolicy, pots, account, model, req, ledger, now)
 }
 
+// checkOverlays narrow an account's check with what this proxy knows live
+// and the brain's document cannot yet (a live connection of an account of
+// a driver's own kind: what it holds, how many slots are serving). An
+// edition's init registers them. Each is applied after the brain's policy and before any
+// record, and each only ever turns an included check into a `no`: the
+// brain's check is never widened. model is the upstream model the dial
+// would send ("" for the brain's own check, which names none).
+var checkOverlays []func(tn *tenant, account, model string, st *acctStanding, c dialCheck, now time.Time) dialCheck
+
 // policyCheckOn is routeCheckOn for a route policy in hand: the brain's
 // (routeCheckOn), or one this proxy holds itself (the video door's,
 // video_api.go, whose pay is this proxy's own configuration).
@@ -982,6 +991,9 @@ func (tn *tenant) policyCheckOn(routeID string, r routePolicy, pots map[string]p
 	st = tn.standingFor(account, now)
 	c = evalDialCheck(r, account, st, pots, ledger, tn.staleMax(), unixSeconds(now), req)
 	c.route = routeID
+	for _, ov := range checkOverlays {
+		c = ov(tn, account, model, st, c, now)
+	}
 	if model == "" {
 		return c, st, false
 	}

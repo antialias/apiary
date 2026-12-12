@@ -9,7 +9,7 @@ pool of model accounts. It is two services:
   account and forwards it. When an account runs out or fails, it moves to the class's next
   member, and it reports what it served to the brain.
 - **`brain/`, the brain** (Python, standard library only). It keeps the accounts (Anthropic API
-  keys, Claude-plan sign-ins, Codex, Kimi, Google Gemini API, a local model) and polls their usage windows. It
+  keys, Claude-plan sign-ins, Codex, Kimi, Google Gemini API) and polls their usage windows. It
   publishes `/preferred`, which says which account each class should use now and what each
   account may spend.
 
@@ -180,16 +180,11 @@ keeps it sealed in the tenant's `kimi.json`, polls Kimi's quota with it, and dis
 the proxy, which signs that tenant's Kimi requests with it; the proxy holds no key of its own.
 Once it is enrolled, the Kimi members of the shipped classes come into use.
 
-**A local model.** Serve one with an Anthropic-compatible API and an OpenAI-style
-`GET /models` (llama-server does both). Point both services at it in `.env`, then run
-`docker compose up -d`:
-
-    LOCAL_UPSTREAM=http://host.docker.internal:8080
-
-Add a class for it to the tenant's `classes.json`. Each member needs `"kind": "provider"`,
-`"provider": "local"`, the server's `model` id, its `context_window` and
-`"anthropic_token_ratio": 1.0`. Claude Code assumes a 200k window for any `claude-` id it
-doesn't know, so keep a local class's prompts within the window you declared.
+**A local model.** The shared edition does not route to one today. The connector that will
+serve one, `proxy/cmd/apiary-machine`, is published here with its own README (it finds the
+model servers on a PC and keeps outbound connections open to a proxy that has the machine
+doors), but the proxy in this edition has no such door yet. The `local` provider earlier
+editions pointed at a llama-server by URL is gone with it.
 
 ## Where this repository comes from
 

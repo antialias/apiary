@@ -270,9 +270,9 @@ func TestAdvertisableConfigured(t *testing.T) {
 	if advertisableConfigured() {
 		t.Fatal("nothing configured must not be advertisable")
 	}
-	// A provider advertises nothing of its own (quota-model C2; local since #135).
+	// A provider advertises nothing of its own (quota-model C2).
 	for _, p := range []*provider{
-		{name: "local", target: mustURL(t, "http://127.0.0.1:11434"), wire: localWire{}},
+		{name: "gpt", target: mustURL(t, "http://y"), wire: codexWire{}},
 		{name: "kimi", target: mustURL(t, "http://x"), wire: bearerWire{}},
 	} {
 		providers = []*provider{p}
@@ -388,9 +388,7 @@ func TestE2EModelsRouteAlwaysRegistered(t *testing.T) {
 	// never fall through to the account path (bearer-injected, brain-dependent).
 	env, restore := newE2E(t)
 	defer restore()
-	oldLocal := localUpstream
-	localUpstream = ""
-	t.Cleanup(func() { localUpstream = oldLocal; providers = nil })
+	t.Cleanup(func() { providers = nil })
 	rebuildProxy(env)
 
 	ids := getModels(t, env.proxy.URL)
@@ -411,9 +409,7 @@ func TestE2EReservedDelegationUnknownTyped503(t *testing.T) {
 	// inferred as an Anthropic lane.
 	env, restore := newE2E(t)
 	defer restore()
-	oldLocal := localUpstream
-	localUpstream = ""
-	t.Cleanup(func() { localUpstream = oldLocal; providers = nil })
+	t.Cleanup(func() { providers = nil })
 	rebuildProxy(env)
 
 	for _, model := range []string{
@@ -447,9 +443,7 @@ func TestE2EReservedDelegationMalformedRowTyped503(t *testing.T) {
 	// and its id is caught by the namespace guard rather than becoming fail-open.
 	env, restore := newE2E(t)
 	defer restore()
-	oldLocal := localUpstream
-	localUpstream = ""
-	t.Cleanup(func() { localUpstream = oldLocal; providers = nil })
+	t.Cleanup(func() { providers = nil })
 	withModelsFile(t, `[{"name":"fast","type":"class","context_window":200000}]`)
 	rebuildProxy(env)
 

@@ -84,7 +84,7 @@ func (o hopOutcome) settled() bool { return o.final && o.phase == "post_head" }
 // memberWireName discriminates the §3 row families by the wire that serves a
 // member: "anthropic" (lane), else the wire's own name (wire.name: "codex"
 // translated, "bearer" kimi, "runway" its asynchronous task, "google" its
-// paid call, "local"), and
+// paid call, "machine" a member's machine), and
 // "other" for a provider not configured here.
 func memberWireName(m classMemberPref) string {
 	if m.Kind == "anthropic" {

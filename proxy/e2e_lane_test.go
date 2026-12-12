@@ -131,6 +131,9 @@ type e2eEnv struct {
 	bindCalls    atomic.Int64      // how many /class-bind requests arrived
 	bindReason   atomic.Value      // string: the /class-bind `reason` ("" = "bind: pointer")
 	bindFacts    atomic.Value      // map[string]any: more /class-bind fields (since, move, refused, holds)
+	// brainExtra, when set, answers any brain path the fake has no case for
+	// (it reports whether it did): a household test's own brain routes.
+	brainExtra atomic.Value // func(http.ResponseWriter, *http.Request) bool
 	// imageMembers (C4): when non-nil the fake brain also serves the image
 	// door's class, "image" (request_kind image), beside the chat class:
 	// on /preferred, with its routes, and on /class-bind, sticky per session
@@ -676,6 +679,9 @@ func newE2E(t *testing.T) (*e2eEnv, func()) {
 				"expires_at": float64(time.Now().Add(time.Hour).Unix()),
 			})
 		default:
+			if extra, _ := env.brainExtra.Load().(func(http.ResponseWriter, *http.Request) bool); extra != nil && extra(w, r) {
+				return
+			}
 			http.NotFound(w, r)
 		}
 	}))
@@ -855,9 +861,7 @@ func TestE2ESplitRoutingSameInstant(t *testing.T) {
 func TestE2EAdvertisedAnthropicIDStillRoutesByLane(t *testing.T) {
 	env, restore := newE2E(t)
 	defer restore()
-	oldLocal := localUpstream
-	localUpstream = ""
-	t.Cleanup(func() { localUpstream = oldLocal; providers = nil })
+	t.Cleanup(func() { providers = nil })
 	withModelsFile(t, `[{"name":"fable-5","display":"Claude Fable 5","type":"anthropic","context_window":200000}]`)
 	rebuildProxy(env)
 

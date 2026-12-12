@@ -61,13 +61,12 @@ func TestHostedProviderNamespace(t *testing.T) {
 }
 
 // The providers are back-ends for class members only (quota-model C2, §2.2 row
-// 10; local since #135): none adds a picker row. With no registry and no class
-// row, the union is empty whatever the provider table holds.
+// 10): none adds a picker row. With no registry and no class row, the union
+// is empty whatever the provider table holds.
 func TestAdvertisedModelsNoProviderRows(t *testing.T) {
-	local := &provider{name: "local", target: mustURL(t, "http://127.0.0.1:11434"), wire: localWire{}}
 	kimi := &provider{name: "kimi", target: mustURL(t, "http://x"), wire: bearerWire{}}
 	gpt := &provider{name: "gpt", target: mustURL(t, "http://y"), wire: codexWire{}}
-	withProviders(t, local, kimi, gpt)
+	withProviders(t, kimi, gpt)
 	oldReg := registry
 	registry = nil
 	t.Cleanup(func() { registry = oldReg })

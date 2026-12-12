@@ -39,7 +39,6 @@ _TMP = tempfile.mkdtemp(prefix="claude-usage-test-")
 os.environ["SWITCH_CREDS_DIR"] = _TMP  # the tenants' dirs, classes.json and lanes.json (absent -> defaults)
 os.environ.pop("SWITCH_CREDS_KEY_FILE", None)  # the plain store; the sealed one is TestCredStore's
 os.environ["SWITCH_KEY"] = "test-switch-key"
-os.environ["LOCAL_UPSTREAM"] = ""  # unset -> local poller disabled (tests set plocal.LOCAL_UPSTREAM)
 os.environ["SWITCH_BRIDGE_URL"] = ""  # set and empty -> the prepaid notices are off (tests fake the bridge)
 
 BRAIN = os.path.dirname(os.path.abspath(__file__))
@@ -69,7 +68,6 @@ from providers import anthropic_subscription as psub  # noqa: E402
 from providers import codex as pcodex  # noqa: E402
 from providers import google_api as pgoogle  # noqa: E402
 from providers import kimi as pkimi  # noqa: E402
-from providers import local as plocal  # noqa: E402
 import tenancy  # noqa: E402
 
 # The tenant these tests run as: the household, the one lan tenant, written to
@@ -131,6 +129,20 @@ ACCT_A = "acct-a@example.com"
 ACCT_B = "acct-b@example.com"
 
 
+
+def _unmetered_reading(as_of):
+    """A fixture account of provider `free`, no driver's: an open allowance
+    with no windows, marked unmetered, and a closed money pot it cannot draw
+    (the shape a reading of a server nothing pays for takes)."""
+    credits = {"id": ex.MONEY_POT, "type": "money", "draw": 2, "unit": None, "unit_usd": None,
+               "entitlement": {"state": "none", "basis": "derived"},
+               "open": False, "open_basis": "derived", "limits": []}
+    return {"provider": "free", "kind": "subscription", "as_of": as_of,
+            "source": "fixture", "ok": True,
+            "plan": {"label": "an unmetered server", "basis": "derived"},
+            "pots": [ex._allowance_pot([], open_=True, open_basis="derived", unmetered=True), credits],
+            "beside": [], "models": {}}
+
 def read(r):
     """(Re)build a test poll result's §1.5 reading from its recorded raw
     provider response, through the brain's own adapter, as the poller does.
@@ -149,8 +161,8 @@ def read(r):
         r["reading"] = papi._reading(as_of)
     elif r.get("provider") == "google":
         r["reading"] = pgoogle._google_reading(as_of)
-    elif r.get("provider") == "local":
-        r["reading"] = plocal._local_reading(as_of)
+    elif r.get("provider") == "free":
+        r["reading"] = _unmetered_reading(as_of)
     else:
         r["reading"] = pkimi._kimi_reading(raw, as_of)[0]
     return r
@@ -1320,16 +1332,16 @@ def frontier_cfg():
     ]}]
 
 
-def local_class_cfg():
-    """The #135 class: a local server's three llama-server presets, as the document declares them."""
+def free_class_cfg():
+    """The #135 class: an unmetered provider's three members, as a document declares them."""
     def member(prio, model, window):
-        return {"priority": prio, "kind": "provider", "provider": "local", "model": model,
+        return {"priority": prio, "kind": "provider", "provider": "free", "model": model,
                 "context_window": window, "anthropic_token_ratio": 1.0,
                 "calibration_ref": "num_ctx, model's own tokenizer", "pay": []}
-    return {"class": "local", "display": "Local (LAN server)", "members": [
-        member(1, "local-gemma4-12b", 65536),
-        member(2, "local-gpt-oss-20b", 65536),
-        member(3, "local-qwen3-coder-30b", 131072)]}
+    return {"class": "free", "display": "Free (unmetered)", "members": [
+        member(1, "model-a", 65536),
+        member(2, "model-b", 65536),
+        member(3, "model-c", 131072)]}
 
 
 def frontier_cfg_ceilings(**by_member):
@@ -1514,12 +1526,12 @@ class TestClassConfig(unittest.TestCase):
                         lg.call_args_list)
 
     def test_sub_200k_member_accepted(self):
-        # The local class's shape: members declaring 64k/128k load and validate.
-        cfg = [local_class_cfg()]
+        # The unmetered class's shape: members declaring 64k/128k load and validate.
+        cfg = [free_class_cfg()]
         self.assertEqual(ex._validate_classes_doc(T, cfg), [])
         out = load_classes(cfg)
         self.assertEqual(out[0]["context_window"], 65536)
-        self.assertEqual(out[0]["floor_member"], "local/local-gemma4-12b")
+        self.assertEqual(out[0]["floor_member"], "free/model-a")
 
     def test_window_change_history_stamped_and_persisted(self):
         # load_classes writes T's classes.json, so its windows file accumulates
@@ -1558,7 +1570,7 @@ class TestClassConfig(unittest.TestCase):
 
     def test_window_floor_drops_class_keeps_rest(self):
         cfg = frontier_cfg() + [{"class": "fast", "members": [
-            {"priority": 1, "kind": "provider", "provider": "local", "model": "qwen",
+            {"priority": 1, "kind": "provider", "provider": "free", "model": "qwen",
              "context_window": 64000}]}]
         out = load_classes(cfg)
         self.assertEqual([c["class"] for c in out], ["frontier"],
@@ -1758,7 +1770,7 @@ def boot_brain(entry, classes_doc, windows=None):
             so.bind(("127.0.0.1", 0))
             port = so.getsockname()[1]
         env = {"PATH": os.environ.get("PATH", ""), "HOME": d, "PORT": str(port), "POLL_INTERVAL": "300",
-               "LOCAL_UPSTREAM": "", "PYTHONDONTWRITEBYTECODE": "1", **files}
+               "PYTHONDONTWRITEBYTECODE": "1", **files}
         log_path = os.path.join(d, "log")
         with open(log_path, "w") as log_f:
             proc = subprocess.Popen([sys.executable, entry], cwd=BRAIN, env=env, stdout=log_f,
@@ -3808,175 +3820,6 @@ class TestFleetFallsThrough(unittest.TestCase):
         self.assertEqual(n, 27 * 9 * 2)
 
 
-class FakeLlamaRouter:
-    """b12110 GET /models before first load: empty args, merged INI preset.
-
-    Every request is recorded: a poll must make exactly one GET /models, never
-    /props or a POST that could load a model.
-    """
-
-    def __init__(self, held):
-        self.held = held  # {preset id: configured ctx-size or None}
-        self.requests = []
-        fake = self
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def send(self, code, body):
-                b = json.dumps(body).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(b)))
-                self.end_headers()
-                self.wfile.write(b)
-
-            def do_GET(self):
-                fake.requests.append(("GET", self.path))
-                if self.path != "/models":
-                    return self.send(404, {"error": "not found"})
-                self.send(200, {"data": [{"id": n, "aliases": [], "object": "model",
-                    "status": {"value": "unloaded", "args": [], "preset":
-                        f"[{n}]\nmodel = /models/{n}.gguf\n" + (f"ctx-size = {ctx}\n" if ctx else "")}}
-                    for n, ctx in fake.held.items()], "object": "list"})
-
-            def do_POST(self):
-                fake.requests.append(("POST", self.path))
-                self.send(400, {"error": "a poll must never POST"})
-
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
-
-    def close(self):
-        self.srv.shutdown()
-        self.srv.server_close()
-
-
-LOCAL_HELD = {"local-gemma4-12b": 65536, "local-gpt-oss-20b": 65536,
-              "local-qwen3-coder-30b": 131072}
-
-
-class TestLocalPoller(unittest.TestCase):
-    """poll_local checks the router's non-loading inventory and merged presets."""
-
-    def setUp(self):
-        self.addCleanup(setattr, plocal, "LOCAL_UPSTREAM", plocal.LOCAL_UPSTREAM)
-        self.addCleanup(setattr, T, "classes", T.classes)
-        T.classes = load_classes([local_class_cfg()])
-
-    def serve(self, held):
-        o = FakeLlamaRouter(held)
-        self.addCleanup(o.close)
-        plocal.LOCAL_UPSTREAM = o.url
-        return o
-
-    def test_a_member_is_never_served_by_the_households_machine(self):
-        # Found live on 2026-11-18: a member's claude-local request was answered by the
-        # household's local server.
-        self.serve(dict(LOCAL_HELD))
-        member = new_tenant("local member")
-        self.addCleanup(ex._registry.delete, member.id)
-        self.assertIn("local", ex._provider_poll_targets(T))
-        self.assertFalse(ex.PROVIDERS["local"]["enabled"](member))
-        self.assertNotIn("local", ex._provider_poll_targets(member))
-        load_classes([local_class_cfg()], member)  # the member's own document names the class too
-        self.assertEqual([c["class"] for c in member.classes], ["local"])
-        code, body = ex._bind_class_session(member, "local", "s-member", time.time())
-        self.assertEqual(code, 503, body)
-
-    def test_unset_disabled(self):
-        plocal.LOCAL_UPSTREAM = ""
-        self.assertFalse(ex.PROVIDERS["local"]["enabled"](T))
-        r = plocal.poll_local(T)
-        self.assertEqual((r["ok"], r["reading"]), (0, None))
-        self.assertEqual(r["err"], "LOCAL_UPSTREAM is not set")
-
-    def test_ok(self):
-        server = self.serve(dict(LOCAL_HELD))
-        self.assertTrue(ex.PROVIDERS["local"]["enabled"](T))
-        r = plocal.poll_local(T)
-        self.assertEqual((r["ok"], r["err"], r["name"], r["provider"]), (1, "", "local", "local"))
-        self.assertEqual(server.requests, [("GET", "/models")])
-        rd = r["reading"]
-        self.assertEqual(rd["source"], "GET /models")
-        self.assertEqual((rd["kind"], rd["plan"]["label"]), ("subscription", "local model server"))
-        allowance, credits = rd["pots"]
-        self.assertEqual((allowance["open"], allowance["limits"]), (True, []))
-        self.assertEqual((credits["id"], credits["open"]), ("credits", False))
-
-    def test_refused(self):
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()  # nothing listens: connection refused
-        plocal.LOCAL_UPSTREAM = f"http://127.0.0.1:{port}"
-        r = plocal.poll_local(T)
-        self.assertEqual((r["ok"], r["reading"]), (0, None))
-        self.assertEqual(r["err"], f"http://127.0.0.1:{port}: connection refused — "
-                                   "check that llama-server is running there")
-
-    def test_mismatch_names_model_and_both_numbers(self):
-        held = dict(LOCAL_HELD)
-        held["local-qwen3-coder-30b"] = 32768
-        self.serve(held)
-        r = plocal.poll_local(T)
-        self.assertEqual((r["ok"], r["reading"]), (0, None))
-        self.assertEqual(r["err"], "local-qwen3-coder-30b: llama-server configures context 32768, "
-                                   "the class declares context_window 131072")
-
-    def test_ctx_size_unset_is_a_mismatch(self):
-        held = dict(LOCAL_HELD)
-        held["local-gemma4-12b"] = None
-        self.serve(held)
-        r = plocal.poll_local(T)
-        self.assertEqual(r["err"], "local-gemma4-12b: llama-server configures context unset, "
-                                   "the class declares context_window 65536")
-
-    def test_missing_model(self):
-        held = dict(LOCAL_HELD)
-        del held["local-gpt-oss-20b"]
-        self.serve(held)
-        r = plocal.poll_local(T)
-        self.assertEqual((r["ok"], r["reading"]), (0, None))
-        self.assertEqual(r["err"], "local-gpt-oss-20b is declared but llama-server does not hold it")
-
-    def test_no_class_declared_polls_models_only(self):
-        T.classes = []
-        self.serve({})
-        self.assertEqual(plocal.poll_local(T)["ok"], 1)
-
-
-class TestLocalRouterContext(unittest.TestCase):
-    def test_unloaded_preset_before_first_spawn(self):
-        self.assertEqual(plocal._local_context({"status": {"value": "unloaded", "args": [],
-            "preset": "[local]\nctx-size = 65536\nparallel = 1\n"}}),
-            (65536, "configures context"))
-
-    def test_loaded_actual_slot_wins_over_configuration(self):
-        model = {"id": "local", "meta": {"n_ctx": 32768},
-                 "status": {"preset": "[local]\nctx-size = 65536\n"}}
-        self.assertEqual(plocal._local_check({"data": [model]}, {"local": 65536}),
-            "local: llama-server serves context 32768, the class declares context_window 65536")
-
-    def test_args_after_unload(self):
-        self.assertEqual(plocal._local_context({"status": {"args": ["llama-server", "--ctx-size", "65536"]}}),
-                         (65536, "configures context"))
-
-    def test_training_window_is_not_configured_context(self):
-        self.assertEqual(plocal._local_context({"context_length": 131072}), (None, "configures context"))
-
-    def test_auto_context_is_not_verified(self):
-        self.assertEqual(plocal._local_context({"status": {"preset": "[local]\nctx-size = 0\n"}}),
-                         (None, "configures context"))
-
-    def test_aliases_are_router_names_too(self):
-        model = {"id": "canonical", "aliases": ["local"],
-                 "status": {"preset": "[canonical]\nctx-size = 65536\n"}}
-        self.assertEqual(plocal._local_check({"data": [model]}, {"local": 65536}), "")
-
-
 class TestBrainServesNoPage(HTTPBase):
     """The brain serves no page: provider accounts are managed on Scry's
     Sources page, or with the brain image's `accounts` command. /auth and
@@ -4371,7 +4214,7 @@ class TestProviderRegistry(unittest.TestCase):
 
     def test_registry_members(self):
         # #72: anthropic joins as an auth FACADE — registered, never polled here.
-        self.assertEqual(set(ex.PROVIDERS), {"kimi", "gpt", "anthropic", "google", "local", "anthropic-api"})
+        self.assertEqual(set(ex.PROVIDERS), {"kimi", "gpt", "anthropic", "google", "anthropic-api"})
 
     def test_poll_dispatch_identity(self):
         self.assertEqual(ex.PROVIDERS["kimi"]["poll"], pkimi.KEYS.poll, "Kimi polls on the keyring")
@@ -4383,7 +4226,7 @@ class TestProviderRegistry(unittest.TestCase):
         self.assertIsNone(ex.PROVIDERS["anthropic"]["poll"])
         self.assertTrue(ex.PROVIDERS["anthropic"]["enabled"](T))
         self.assertNotIn("anthropic", ex._provider_poll_targets(T))
-        self.assertEqual(set(ex._pollable_provider_ids()), {"kimi", "gpt", "google", "local"})
+        self.assertEqual(set(ex._pollable_provider_ids()), {"kimi", "gpt", "google"})
 
     def test_kimi_enabled_is_live(self):
         set_kimi_key("sk-kimi-testdeadbeef")
@@ -4713,10 +4556,11 @@ class TestReauthFlow(HTTPBase):
                          "a profile-less grant must not touch the creds file")
 
 
-def local_result(ok=1, good_age=0):
-    """A local poll result shaped like poll_local()'s output."""
+def free_result(ok=1, good_age=0):
+    """An unmetered provider's poll result (provider `free`, a name no driver
+    holds): the shape every unmetered reading takes."""
     now = time.time()
-    return read({"name": "local", "kind": "provider", "provider": "local", "ok": ok,
+    return read({"name": "free", "kind": "provider", "provider": "free", "ok": ok,
                  "ts": now, "good_ts": now - good_age, "stale": 0, "http": 0, "err": "",
                  "retry_after": None, "raw": {}})
 
@@ -4791,24 +4635,24 @@ class TestClassOrder(unittest.TestCase):
         c = {"class": "pics", "members": [
             {"priority": 1, "kind": "provider", "provider": "gpt", "model": "a"},
             {"priority": 2, "kind": "provider", "provider": "kimi", "model": "b"},
-            {"priority": 3, "kind": "provider", "provider": "local", "model": "c"}]}
+            {"priority": 3, "kind": "provider", "provider": "free", "model": "c"}]}
         if order:
             c["order"] = order
         return c
 
     def verdicts(self, *checks):
-        ids = ("gpt/a", "kimi/b", "local/c")
+        ids = ("gpt/a", "kimi/b", "free/c")
         return {i: {"check": {"check": c, "basis": "fresh", "pot": "kimi/credits" if c == "paid" else None},
                     "effective": 10.0}
                 for i, c in zip(ids, checks)}
 
     def test_pointer(self):
         v = self.verdicts("no", "paid", "included")
-        self.assertEqual(ex._class_pointer(self.cls(), v, []), "local/c", "funding: included first")
-        self.assertEqual(ex._class_pointer(self.cls("funding"), v, []), "local/c")
+        self.assertEqual(ex._class_pointer(self.cls(), v, []), "free/c", "funding: included first")
+        self.assertEqual(ex._class_pointer(self.cls("funding"), v, []), "free/c")
         self.assertEqual(ex._class_pointer(self.cls("priority"), v, []), "kimi/b", "priority: the paid member ahead")
         self.assertEqual(ex._class_pointer(self.cls("priority"), self.verdicts("no", "no", "included"), []),
-                         "local/c")
+                         "free/c")
         self.assertIsNone(ex._class_pointer(self.cls("priority"), self.verdicts("no", "no", "no"), []))
 
     def test_validated(self):
@@ -6465,18 +6309,15 @@ class TestAuthRegistryShape(unittest.TestCase):
     shaped: the declared-data half serializes, the callable half is callable.
     A future provider is one row; this test is the row's checklist."""
 
-    ALLOWED_KINDS = {"oauth-pkce", "oauth-rotating", "static-key"}
+    ALLOWED_KINDS = {"oauth-pkce", "oauth-rotating", "static-key", "machine"}
     ALLOWED_ROTATION = {"strict", "independent", "none"}
-    ALLOWED_FLOWS = {"paste-code", "paste-url", "paste-key"}
+    ALLOWED_FLOWS = {"paste-code", "paste-url", "paste-key", "machine"}
 
     def test_every_row_carries_a_complete_authority(self):
-        # Local has no authority (#135): a LAN address in a file, no
-        # credential at all. Every reader skips an auth-less row. An edition
-        # with more drivers runs this test over its own rows too.
-        self.assertIsNone(ex.PROVIDERS["local"].get("auth"), "local")
+        # An edition with more drivers runs this test over its own rows too.
+        # A step the brain does not drive (a machine is enrolled and revoked
+        # by its device) is absent, or words that say where it is done.
         for pid, p in ex.PROVIDERS.items():
-            if pid == "local":
-                continue
             a = p.get("auth")
             self.assertIsNotNone(a, f"{pid}: every registered provider is authorizable")
             self.assertIn(a["kind"], self.ALLOWED_KINDS, pid)
@@ -6489,8 +6330,11 @@ class TestAuthRegistryShape(unittest.TestCase):
             self.assertTrue(e["instructions"], pid)
             for f in e["fields"]:
                 self.assertEqual(set(f), {"name", "label", "secret"}, f"{pid}: {f}")
-            for fn in ("status", "begin", "complete", "remove"):
-                self.assertTrue(callable(a[fn]), f"{pid}.{fn}")
+            self.assertTrue(callable(a["status"]), f"{pid}.status")
+            for fn in ("begin", "complete", "remove"):
+                self.assertTrue(callable(a.get(fn)) or a.get(fn) is None
+                                or (isinstance(a[fn], str) and a[fn]), f"{pid}.{fn}")
+            self.assertEqual(callable(a.get("begin")), callable(a.get("complete")), pid)
 
     def test_custody_semantics_are_the_documented_ones(self):
         self.assertEqual(ex.PROVIDERS["gpt"]["auth"]["custody"]["rotation"], "strict",
@@ -6522,7 +6366,7 @@ class TestPreferredProvidersRollbackSafety(AuthHTTP):
         migrated = ex._migrate_state(
             {"providers": {"anthropic": {"account": "x"}, "kimi": {"account": "kimi"}}},
             ex._lane_names, [], ex._pollable_provider_ids())
-        self.assertEqual(set(migrated["providers"]), {"kimi", "gpt", "google", "local"})
+        self.assertEqual(set(migrated["providers"]), {"kimi", "gpt", "google"})
 
 
 class TestAuthProvidersEndpoint(AuthHTTP):
@@ -7366,7 +7210,7 @@ class TestClassesPerTenant(DocAPIBase):
 
     def a_doc(self):
         """A's document: frontier (offered, an exact money pay on opus and
-        gpt, an allowance-like exact pot on kimi, a calibration note), local
+        gpt, an allowance-like exact pot on kimi, a calibration note), free
         (offered, but a provider no member can connect), and beta (not
         offered, on the sonnet lane), with a lanes map paying an exact pot."""
         frontier = pay_cfg(opus=[POT_A], gpt=["gpt/credits"], kimi=["kimi/*", "kimi/allowance"])[0]
@@ -7374,10 +7218,10 @@ class TestClassesPerTenant(DocAPIBase):
         gpt = next(m for m in frontier["members"] if m.get("provider") == "gpt")
         gpt["calibration_ref"] = "the operator's note"
         gpt["calibrated_at"] = "2026-11-01"
-        local = local_class_cfg()
-        local["onboarding"] = True
+        free = free_class_cfg()
+        free["onboarding"] = True
         beta = dict(sonnet_class(), onboarding=False)
-        return {"classes": [frontier, local, beta], "lanes": {"opus": {"pay": [POT_A]}}}
+        return {"classes": [frontier, free, beta], "lanes": {"opus": {"pay": [POT_A]}}}
 
     def raw(self, method, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -7398,7 +7242,7 @@ class TestClassesPerTenant(DocAPIBase):
     def setUp(self):
         super().setUp()
         load_classes(self.a_doc())
-        self.assertEqual([c["class"] for c in T.classes], ["frontier", "local", "beta"], T.classes_warnings)
+        self.assertEqual([c["class"] for c in T.classes], ["frontier", "free", "beta"], T.classes_warnings)
         tid = tenancy.new_tenant_id()
         code, body, _ = self.raw("PUT", f"/tenants/{tid}", {"name": "member b", "lan": False, "tap": "metadata"})
         self.assertEqual(code, 200, body)
@@ -7415,7 +7259,7 @@ class TestClassesPerTenant(DocAPIBase):
         with open(self.B.classes_file) as f:
             doc = json.load(f)
         self.assertEqual([c["class"] for c in doc["classes"]], ["frontier"],
-                         "beta is not offered; local's only rungs are not connectable, so it emptied")
+                         "beta is not offered; free's only rungs are not connectable, so it emptied")
         rungs = {m.get("lane") or m["provider"]: m for m in doc["classes"][0]["members"]}
         self.assertEqual(rungs["opus"]["pay"], ["anthropic/*"], "a money pot becomes the provider's")
         self.assertEqual(rungs["gpt"]["pay"], ["gpt/*"])
@@ -7436,9 +7280,9 @@ class TestClassesPerTenant(DocAPIBase):
         self.assertIn({"class": "frontier", "member": "kimi/kimi-k3", "pay": "kimi/allowance", "why": "exact_pay"},
                       whys)
         self.assertEqual([{k: v for k, v in d.items() if k != "pay"} for d in whys], body["dropped"])
-        for m in local_class_cfg()["members"]:
-            self.assertIn({"class": "local", "member": f"local/{m['model']}", "why": "not_connectable"}, whys)
-        self.assertIn({"class": "local", "why": "empty"}, whys)
+        for m in free_class_cfg()["members"]:
+            self.assertIn({"class": "free", "member": f"free/{m['model']}", "why": "not_connectable"}, whys)
+        self.assertIn({"class": "free", "why": "empty"}, whys)
         self.assertFalse(any(d.get("class") == "beta" for d in whys), "a class not offered is not a loss")
         with open(self.B.classes_file + ".history.jsonl") as f:
             entries = [json.loads(line) for line in f]
@@ -7615,7 +7459,7 @@ class TestClassesPerTenant(DocAPIBase):
         self.assertEqual(cat["lanes"], {"opus": {"model": "claude-opus-4-8", "context_window": 200000},
                                         "sonnet": {"model": "claude-sonnet-4-5", "context_window": 200000}},
                          "each lane a rung of A's rides, and no other")
-        self.assertEqual(set(cat["models"]), {"gpt/gpt-5.6", "kimi/kimi-k3"}, "nothing of local")
+        self.assertEqual(set(cat["models"]), {"gpt/gpt-5.6", "kimi/kimi-k3"}, "nothing of free")
         self.assertEqual(cat["models"]["gpt/gpt-5.6"],
                          {"context_window": 400000, "anthropic_token_ratio": 0.6, "calibrated_at": "2026-11-01",
                           "modality": ex._model_modality("gpt", "gpt-5.6")})
@@ -10630,7 +10474,7 @@ class TestEventsValidator(_LogCapture, unittest.TestCase):
 
     def test_every_adapter_without_a_mechanism_says_none(self):
         for rd in (pkimi._kimi_reading(kimi_raw(five_hour=8.0, weekly=20.0), 1.0)[0],
-                   plocal._local_reading(1.0), papi._reading(1.0)):
+                   papi._reading(1.0)):
             pot = ex._reading_pot(rd, ex.ALLOWANCE_POT)
             with self.subTest(rd["provider"]):
                 self.assertEqual((pot["events"], pot["events_basis"]),
@@ -14279,7 +14123,6 @@ class TestFleetAsks(unittest.TestCase):
             "max-a": {"kind": "auth", "sign_in": "oauth"},
             "gpt": {"kind": "none", "sign_in": "oauth"},
             "kimi": {"kind": "auth", "sign_in": "key"}})
-        self.assertNotIn("auth", ex.PROVIDERS["local"], "local has no row to raise an ask")
 
 
 class TestFleetAsksOnTheDocument(SizingBase):
@@ -16908,63 +16751,63 @@ class TestBurnImport(HTTPBase, SizingBase):
         self.assertEqual((code, out["added"]), (200, 2))
 
 
-class TestLocalRoutes(PayBase):
-    """The local class on live state (#135): one account, `local`; a measured
+class TestUnmeteredRoutes(PayBase):
+    """An unmetered class on live state: one account, `free`; a measured
     reading reads included with no money; never measured reads no (unknown)."""
 
     def test_route_accounts_and_check(self):
-        classes_reset(opus_acct(30, resets=True), local_result(), cfg=[local_class_cfg()])
-        r = ex._preferred_payload(T)["routes"]["local/local/local-gemma4-12b"]
-        self.assertEqual((r["provider"], r["accounts"], r["pay"]), ("local", ["local"], []))
-        self.assertEqual(route_check("local/local/local-gemma4-12b", "local")["check"], "included")
-        st = ex._preferred_payload(T)["accounts"]["local"]
+        classes_reset(opus_acct(30, resets=True), free_result(), cfg=[free_class_cfg()])
+        r = ex._preferred_payload(T)["routes"]["free/free/model-a"]
+        self.assertEqual((r["provider"], r["accounts"], r["pay"]), ("free", ["free"], []))
+        self.assertEqual(route_check("free/free/model-a", "free")["check"], "included")
+        st = ex._preferred_payload(T)["accounts"]["free"]
         self.assertEqual((st["kind"], st["allowance"]["open"], st["money"]["credits"]["open"]),
                          ("subscription", True, False))
 
     def test_members_read_ok_and_usable(self):
         # A fresh, ok poll of an unmetered account is the whole answer: no
         # number is missing, so each member reads ok/usable, not no_quota_data.
-        classes_reset(opus_acct(30, resets=True), local_result(), cfg=[local_class_cfg()])
-        members = ex._preferred_payload(T)["classes"]["local"]["members"]
+        classes_reset(opus_acct(30, resets=True), free_result(), cfg=[free_class_cfg()])
+        members = ex._preferred_payload(T)["classes"]["free"]["members"]
         self.assertEqual([(m["id"], m["status"], m["usable"], m["targets"]) for m in members],
-                         [("local/local-gemma4-12b", "ok", True, {"local": None}),
-                          ("local/local-gpt-oss-20b", "ok", True, {"local": None}),
-                          ("local/local-qwen3-coder-30b", "ok", True, {"local": None})])
+                         [("free/model-a", "ok", True, {"free": None}),
+                          ("free/model-b", "ok", True, {"free": None}),
+                          ("free/model-c", "ok", True, {"free": None})])
 
     def test_stale_members_read_stale(self):
-        classes_reset(opus_acct(30, resets=True), local_result(good_age=ex.STALE_MAX + 100),
-                      cfg=[local_class_cfg()])
-        m = ex._preferred_payload(T)["classes"]["local"]["members"][0]
+        classes_reset(opus_acct(30, resets=True), free_result(good_age=ex.STALE_MAX + 100),
+                      cfg=[free_class_cfg()])
+        m = ex._preferred_payload(T)["classes"]["free"]["members"][0]
         self.assertEqual((m["status"], m["usable"]), ("stale", False))
 
-    def test_unmetered_is_locals_alone(self):
+    def test_unmetered_is_the_marks_alone(self):
         # Only a reading marked unmetered skips the number: every other
         # provider's reading lacks the mark, and an open allowance with no
         # windows that is not marked still reads no_quota_data.
-        self.assertTrue(ex._unmetered(local_result()))
+        self.assertTrue(ex._unmetered(free_result()))
         for r in (kimi_result(), gpt_result(), runway_result()):
             self.assertFalse(ex._unmetered(r), r["provider"])
-        unmarked = local_result()
+        unmarked = free_result()
         unmarked["reading"]["pots"][0].pop("unmetered")
-        classes_reset(opus_acct(30, resets=True), cfg=[local_class_cfg()])
+        classes_reset(opus_acct(30, resets=True), cfg=[free_class_cfg()])
         with T.lock:
-            T.state["local"] = unmarked
-        m = ex._preferred_payload(T)["classes"]["local"]["members"][0]
+            T.state["free"] = unmarked
+        m = ex._preferred_payload(T)["classes"]["free"]["members"][0]
         self.assertEqual((m["status"], m["usable"]), ("no_quota_data", False))
 
-    def test_bind_lands_on_gemma(self):
-        classes_reset(opus_acct(30, resets=True), local_result(), cfg=[local_class_cfg()])
-        code, p = self.bind(cname="local")
+    def test_bind_lands_on_the_first_member(self):
+        classes_reset(opus_acct(30, resets=True), free_result(), cfg=[free_class_cfg()])
+        code, p = self.bind(cname="free")
         self.assertEqual(code, 200)
         self.assertEqual((p["route"], p["check"]["check"]),
-                         ("local/local/local-gemma4-12b", "included"))
+                         ("free/free/model-a", "included"))
 
     def test_never_measured_is_unknown(self):
-        classes_reset(opus_acct(30, resets=True), cfg=[local_class_cfg()])
+        classes_reset(opus_acct(30, resets=True), cfg=[free_class_cfg()])
         with mock.patch.object(ex, "_provider_poll_targets",
-                               return_value={"local": ("local", None)}):
+                               return_value={"free": ("free", None)}):
             ex.compute_preferred(T)
-            c = route_check("local/local/local-gemma4-12b", "local")
+            c = route_check("free/free/model-a", "free")
         self.assertEqual((c["check"], c["reason"]), ("no", "unknown"))
 
 

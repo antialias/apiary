@@ -249,12 +249,11 @@ func TestE2EBetaFlagOnClassPaths(t *testing.T) {
 	}
 }
 
-// With the local provider not configured, a stale claude-local-* picker id
-// (the rows #135 deleted) must die as a typed 503 — never fall through to lane
-// routing and reach Anthropic under an injected account bearer. The provider
-// configured is e2e_local_test.go's TestE2ELocalStaleTagIsRefusedNeverForwarded.
+// A stale claude-local-* picker id (a retired provider's, deleted with it)
+// must die as a typed 503 — never fall through to lane routing and reach
+// Anthropic under an injected account bearer.
 func TestE2ELocalStaleTagWhenDisabled(t *testing.T) {
-	h, restore := newE2EHosted(t, "/anthropic") // localUpstream = "" in this harness
+	h, restore := newE2EHosted(t, "/anthropic")
 	defer restore()
 
 	resp := h.post(t, "claude-local-qwen3.6:35b-a3b", "CLIENT")

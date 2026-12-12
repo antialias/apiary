@@ -204,17 +204,38 @@ var repBoot = func() string {
 	return "boot-" + hex.EncodeToString(b[:])
 }()
 
-// servedQueued is one served event waiting to be sent.
-type servedQueued struct{ ev servedEvent }
+// servedQueued is one served event waiting to be sent, or another event
+// that rides the served events' seq (an edition's receipt of a job a
+// member's machine served): body, when set, renders it in place of the
+// served event's own wire.
+type servedQueued struct {
+	ev   servedEvent
+	body func(servedEvent) map[string]any
+}
+
+// wire is the event's body as posted.
+func (q *servedQueued) wire() map[string]any {
+	if q.body != nil {
+		return q.body(q.ev)
+	}
+	return q.ev.wire()
+}
 
 // reportServedEvent queues a served event under the next seq and wakes the
 // sender. Called once a request's response has ended; it never blocks beyond
 // repMu.
 func (tn *tenant) reportServedEvent(ev servedEvent) int64 {
+	return tn.reportServedBody(ev, nil)
+}
+
+// reportServedBody is reportServedEvent with the body rendered by body when
+// it is not nil: the event's id, boot and seq are the served counter's, so
+// the brain's gap rule covers it with the served events.
+func (tn *tenant) reportServedBody(ev servedEvent, body func(servedEvent) map[string]any) int64 {
 	tn.repMu.Lock()
 	tn.repServedSeq++
 	ev.id, ev.boot, ev.seq = newReportID(), repBoot, tn.repServedSeq
-	tn.repServed = append(tn.repServed, &servedQueued{ev: ev})
+	tn.repServed = append(tn.repServed, &servedQueued{ev: ev, body: body})
 	for len(tn.repServed) > reportServedMax {
 		tn.repServed[0] = nil
 		tn.repServed = tn.repServed[1:]
@@ -700,7 +721,7 @@ func (tn *tenant) reportBatch() []sentReport {
 		if len(out) == reportBatchMax {
 			break
 		}
-		out = append(out, sentReport{srv: q, id: q.ev.id, body: q.ev.wire()})
+		out = append(out, sentReport{srv: q, id: q.ev.id, body: q.wire()})
 	}
 	tn.repMu.Unlock()
 	return out

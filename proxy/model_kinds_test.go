@@ -64,13 +64,12 @@ func providerMember(id, provider, model string) classMemberPref {
 
 // One row of every kind in a single answer, each with its own effort verdict.
 func TestModelsHandlerKindAndEffortPerKind(t *testing.T) {
-	// The providers are configured but add no row (quota-model C2; local
-	// since #135): a provider is reached only as a class member.
-	local := &provider{name: "local", target: mustURL(t, "http://127.0.0.1:11434"), wire: localWire{}}
+	// The providers are configured but add no row (quota-model C2): a
+	// provider is reached only as a class member.
 	kimi := &provider{name: "kimi", target: mustURL(t, "https://kimi.example/anthropic"),
 		wire: bearerWire{}}
 	gpt := &provider{name: "gpt", target: mustURL(t, "https://codex.example"), wire: codexWire{}}
-	withProviders(t, local, kimi, gpt)
+	withProviders(t, kimi, gpt)
 
 	oldReg := registry
 	registry = []registryEntry{
@@ -85,7 +84,7 @@ func TestModelsHandlerKindAndEffortPerKind(t *testing.T) {
 			ContextWindow: 65536})
 	withRouterView(t, true, time.Now(), map[string]classPref{
 		"frontier": {Members: []classMemberPref{anthropicMember("opus-5-5")}},
-		"local":    {Members: []classMemberPref{providerMember("local/local-gemma4-12b", "local", "local-gemma4-12b")}},
+		"local":    {Members: []classMemberPref{providerMember("kimi/kimi-k3", "kimi", "kimi-k3")}},
 	})
 
 	rows := modelsRows(t)

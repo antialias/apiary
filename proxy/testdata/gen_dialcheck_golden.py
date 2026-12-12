@@ -85,14 +85,6 @@ def kimi(used=20.0, as_of=NOW - 60):
                  "allowance": {"open": None, "windows": {"five_hour": win(used, NOW + 2 * H, "5h")}},
                  "money": {"credits": {"open": None, "balance": None, "unit": None}}}, None)
 
-def local(as_of=NOW - 60):
-    """The LAN box (#135): an allowance open while the poll succeeds, no
-    windows, no money pot it can draw."""
-    return aged({"provider": "local", "as_of": as_of, "next_poll_at": NOW + 240,
-                 "allowance": {"open": True if as_of is not None else None, "windows": {}},
-                 "money": {"credits": {"open": False if as_of is not None else None,
-                                       "balance": None, "unit": None}}}, None)
-
 def route(rid, pay=(), stop_at=None, scope=None):
     return {"id": rid, "pay": list(pay), "stop_at": stop_at, "scope": scope}
 
@@ -248,15 +240,6 @@ case("codex 2h stale, pay [gpt/credits]: used at its last value",
      route(GPT, pay=["gpt/credits"]), "gpt", codex(as_of=NOW - 2 * H), chk("included", basis="stale"))
 case("codex 2h stale with credits closed is used at its last value",
      route(GPT), "gpt", codex(as_of=NOW - 2 * H, credits=False), chk("included", basis="stale"))
-
-# --- the local class (#135): a LAN box's llama-server, measured by its poll ---
-LOCAL = "local/local/local-gemma4-12b"
-case("local measured, no windows, no money: included",
-     route(LOCAL), "local", local(), chk("included"))
-case("local 2h stale (the PC went away after a good poll): used at its last reading",
-     route(LOCAL), "local", local(as_of=NOW - 2 * H), chk("included", basis="stale"))
-case("local never measured: unknown until the first reading",
-     route(LOCAL), "local", local(as_of=None), chk("no", reason="unknown", until=NOW + 240, basis="unknown"))
 
 # --- the image route (C4): the codex image model in class `image`, at
 # pay [gpt/credits]. Same account, same checks as chat
@@ -953,12 +936,20 @@ ucase("image, gpt blocked over a spent window with a usable reset: blocked wins,
            retryable=False),
       given={IMG: {"gpt": BLOCKED}}, request=req(None))
 
-doc = {"_comment": ("Dial-check golden fixtures (quota-model 50 §1.6, §5.1). Generated; both "
-                    "evaluators read this file: the brain (test_exporter.py DialCheckGolden) and the "
-                    "proxy (dialcheck_test.go). Times are epoch seconds; `until` is a time, "
-                    "\"until_paid\" or null. `ledger` is the /preferred ledger block's period, "
-                    "as_of and per-pot spend (null: none read)."),
-       "now": NOW, "stale_max_s": 1800, "cases": cases, "verdicts": verdicts, "paid_orders": paid_orders,
-       "unavailable": unavailable}
-json.dump(doc, sys.stdout, indent=1)
-sys.stdout.write("\n")
+def dump(cases, verdicts=(), paid_orders=(), unavailable=(), comment=None):
+    """Write one golden document to stdout; a sibling generator with cases of
+    its own (an edition's) imports this and the helpers above."""
+    doc = {"_comment": comment or (
+               "Dial-check golden fixtures (quota-model 50 §1.6, §5.1). Generated; both "
+               "evaluators read this file: the brain (test_exporter.py DialCheckGolden) and the "
+               "proxy (dialcheck_test.go). Times are epoch seconds; `until` is a time, "
+               "\"until_paid\" or null. `ledger` is the /preferred ledger block's period, "
+               "as_of and per-pot spend (null: none read)."),
+           "now": NOW, "stale_max_s": 1800, "cases": list(cases), "verdicts": list(verdicts),
+           "paid_orders": list(paid_orders), "unavailable": list(unavailable)}
+    json.dump(doc, sys.stdout, indent=1)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    dump(cases, verdicts, paid_orders, unavailable)

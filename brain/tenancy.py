@@ -93,6 +93,8 @@ class Tenant:
         self.dir = dir_
         self.store = store
         self.stores = {}
+        # store_for's: two threads asking first for one driver's store get one store.
+        self.stores_lock = threading.RLock()
         self.created_at = time.time()
         for key, fname in FILES.items():
             setattr(self, key + "_file", os.path.join(dir_, fname))
@@ -120,10 +122,14 @@ class Tenant:
         return os.path.join(self.dir, fname)
 
     def store_for(self, pid, make):
-        """The driver's per-tenant store, made by `make(tenant)` the first time."""
+        """The driver's per-tenant store, made by `make(tenant)` the first time
+        (once, whichever threads ask at once)."""
         s = self.stores.get(pid)
         if s is None:
-            s = self.stores[pid] = make(self)
+            with self.stores_lock:
+                s = self.stores.get(pid)
+                if s is None:
+                    s = self.stores[pid] = make(self)
         return s
 
     def record(self):

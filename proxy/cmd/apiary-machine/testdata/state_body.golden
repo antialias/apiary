@@ -1,0 +1,107 @@
+{
+  "declaration": {
+    "name": "golden",
+    "version": "dev",
+    "platform": "linux/amd64",
+    "slots": 2,
+    "receipt_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+    "hardware": {
+      "os": "linux",
+      "arch": "amd64",
+      "gpus": [
+        {
+          "name": "NVIDIA GeForce RTX 4090",
+          "memory_mb": 24564,
+          "driver": "560.35.03"
+        }
+      ]
+    },
+    "models": [
+      {
+        "id": "machine/qwen-image-2.1-74ac8c3780e4",
+        "name": "qwen-image-2.1",
+        "kind": "image",
+        "backend": "image-host",
+        "digest": "74ac8c3780e4ab43ba8c43639f6aafc939c96f5818a4c7077ccfa0dbe8633c5f",
+        "components": [
+          {
+            "name": "qwen3vl_8b_int8_convrot.safetensors",
+            "sha256": "67905ad3cc2dd52b1f5f6a6d2814de0396618b29b4238b9af5207aeb69936e6d"
+          },
+          {
+            "name": "qwen_image_2.1_int8_convrot.safetensors",
+            "sha256": "f5bb23b1b2023793405c7407c144e7b5cf8f55576441518cf98b98a70a88be7f"
+          },
+          {
+            "name": "qwen_image_2.1_vae_bf16.safetensors",
+            "sha256": "e089e84942af6414b066654f297dfbb11bf84b3e8b46d7252710076aff68d122"
+          }
+        ],
+        "workflow": "da7f739f627198465eeab537a6f7a435dc4a0c332f9e4a8462293eb3f4ab7ee0",
+        "accepts": {
+          "background": [
+            "auto",
+            "opaque"
+          ],
+          "mask": false,
+          "output_format": [
+            "png"
+          ],
+          "quality": [
+            "auto",
+            "low",
+            "medium",
+            "high"
+          ],
+          "references": 10,
+          "sizes": {
+            "max_pixels": 4194304,
+            "max_side": 2048,
+            "min_side": 256,
+            "multiple": 32
+          }
+        }
+      },
+      {
+        "id": "machine/gemma-3-12b-it-59d8404210de",
+        "name": "gemma-3-12b-it",
+        "kind": "chat",
+        "backend": "llama-server",
+        "digest": "59d8404210dec06d2d1e13f36838624da0f34bd9457d2631d860c98e8a326824",
+        "components": [
+          {
+            "name": "gemma-3-12b-it-Q4_K_M.gguf",
+            "sha256": "6cda4c58c2fcab8f99858fb449a0e7e055f1b5eca2d106858f4b9010cc9fb24b"
+          }
+        ],
+        "quant": "Q4_K_M",
+        "context": 65536
+      },
+      {
+        "id": "machine/gemma-3-4b-vision-8d2c5eaf1176",
+        "name": "gemma-3-4b-vision",
+        "kind": "chat",
+        "backend": "llama-server",
+        "digest": "8d2c5eaf11762b95951f0558e3b66db5d0d5621c674153afc6a9624cabb1f278",
+        "components": [
+          {
+            "name": "gemma-3-4b-it-Q8_0.gguf",
+            "sha256": "2d2de74aacb2f9f021a4aa51781823979c618e50a13b7cd2e84f93b998a4ff1a"
+          },
+          {
+            "name": "mmproj-gemma-3-4b-it-F16.gguf",
+            "sha256": "3d1713326b4d9bdf765c7353055de0f2a95797783d9cf6baf5590c6ada275167"
+          }
+        ],
+        "quant": "Q8_0",
+        "context": 32768
+      }
+    ]
+  },
+  "busy": false,
+  "reason": null,
+  "held": {
+    "machine/gemma-3-12b-it-59d8404210de": "card"
+  },
+  "in_flight": 1
+}

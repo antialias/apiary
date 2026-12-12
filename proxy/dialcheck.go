@@ -94,7 +94,8 @@ type potLimit struct {
 type acctStanding struct {
 	Provider string `json:"provider"`
 	// Kind is the account's kind (§1.2): "subscription", or "api" (no
-	// allowance; every dial draws its money pot, Runway's balance).
+	// allowance; every dial draws its money pot, Runway's balance), or a
+	// kind of a driver's own, whose check an edition registers (kindChecks).
 	Kind       string   `json:"kind"`
 	AsOf       *float64 `json:"as_of"`
 	NextPollAt *float64 `json:"next_poll_at"`
@@ -118,7 +119,28 @@ type acctStanding struct {
 	Plan *struct {
 		Label *string `json:"label"`
 	} `json:"plan,omitempty"`
+	// Own is the standing as the brain sent it, key by key: the facts of a
+	// driver's own kind ride here, for the edition's check (kindChecks) and
+	// overlays (checkOverlays) to decode.
+	Own map[string]json.RawMessage `json:"-"`
 }
+
+// UnmarshalJSON parses the standing's known keys and keeps every key raw in
+// Own.
+func (st *acctStanding) UnmarshalJSON(b []byte) error {
+	type plain acctStanding
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*st = acctStanding(p)
+	return json.Unmarshal(b, &st.Own)
+}
+
+// kindChecks is the dial check of each account kind of a driver's own
+// (§1.6, in place of the walk below), registered by the edition that knows
+// the kind; it mirrors the brain's driver, as the walk mirrors the brain.
+var kindChecks = map[string]func(*acctStanding) dialCheck{}
 
 // planLabel is the account's plan label, "" when none was read.
 func (st *acctStanding) planLabel() string {
@@ -592,6 +614,9 @@ func evalDialCheck(r routePolicy, account string, st *acctStanding, pots map[str
 			next = untilAt(st.NextPollAt)
 		}
 		return dialCheck{Check: checkNo, Reason: "unknown", Until: next, Basis: "unknown"}
+	}
+	if own := kindChecks[st.Kind]; own != nil {
+		return own(st)
 	}
 	if st.Kind == "api" && (st.Allowance.Open == nil || !*st.Allowance.Open) {
 		return apiCheck(r, account, st, pots, ledger, staleMax, now, req)

@@ -34,7 +34,7 @@ type sessionFact struct {
 	tier    string // the funding tier the serving hop drew on (dialCheck.funding)
 	// provider is the serving hop's provider id as the hop knew it: anthropic
 	// for an Anthropic lane, a class member's provider ("gpt", "kimi"), a
-	// direct provider's name ("local"); "" when the hop did not say.
+	// direct provider's name ("machine"); "" when the hop did not say.
 	provider string
 	lane     string // the Anthropic lane that served, "" for a provider hop
 	// pinned: the serving hop was held to its member by a pin (the class

@@ -116,13 +116,15 @@ from urllib.parse import parse_qs, urlparse
 #                      exactly these. A unit not
 #                      listed has no rule, and none of its charges are counted
 #   _MODEL_MODALITY    (provider, model) -> what the model makes, when not chat
-#   ROUTES             (method, path) -> a driver's HTTP handler
+#   ROUTES             (method, path) -> a driver's HTTP handler under /t/<tenant>
+#   ROOT_ROUTES        (method, path) -> a driver's HTTP handler outside every tenant
 #   EVENT_ROW_ANNOTATORS what a driver adds to each event's published row
 #   FORECAST_RESULT_HOOKS what runs on each forecast result the worker stores
 #   ROW_ANNOTATORS     what a driver adds to each fleet row as the forecast is attached
-from providers import (PROVIDERS, ROUTES, EVENT_ROW_ANNOTATORS, FORECAST_RESULT_HOOKS,  # noqa: E402
-                       ROW_ANNOTATORS, _API_POTS, _COUNTABLE_UNITS, _LEDGER_RATE_TABLES,
-                       _LEDGER_RATES, _MODEL_MODALITY)
+from providers import (PROVIDERS, ROUTES, ROOT_ROUTES, EVENT_ROW_ANNOTATORS,  # noqa: E402
+                       FORECAST_RESULT_HOOKS, ROW_ANNOTATORS, OWN_KINDS, REPORT_KINDS,
+                       CLASS_FIELDS, _API_POTS, _COUNTABLE_UNITS, _LEDGER_RATE_TABLES,
+                       _LEDGER_RATES, _MODEL_MODALITY, find_route)
 import credstore  # noqa: E402 — the sealed store every tenant file goes through
 import notices  # noqa: E402 — the prepaid "needs payment" notices
 import tenancy  # noqa: E402 — Tenant and the registry
@@ -258,13 +260,27 @@ MONEY_POT = "credits"
 
 
 def _money_pot(provider):
-    """The name of an account's money pot, by its provider."""
+    """The name of an account's money pot, by its provider; None for a driver
+    whose accounts have none (its row's money_pot: an allowance only, which
+    nothing pays for)."""
+    row = PROVIDERS.get(provider) or {}
+    if "money_pot" in row:
+        return row["money_pot"]
     return _API_POTS.get(provider, MONEY_POT)
+
+
+def _own_kind_row(standing):
+    """The driver row of a standing whose account kind is a driver's own
+    (providers.OWN_KINDS), or None when the core's walk applies."""
+    return OWN_KINDS.get((standing or {}).get("kind"))
 
 
 def _account_kind(provider):
     """subscription | api (§1.2), by provider: what an account is before any
-    reading says so."""
+    reading says so; or the kind its driver declares (account_kind)."""
+    declared = (PROVIDERS.get(provider) or {}).get("account_kind")
+    if declared:
+        return declared
     return "api" if provider in _API_POTS else "subscription"
 
 # The runtime-config API (#92, ui-revamp §6): request bodies carry WHOLE
@@ -403,6 +419,12 @@ def _tenant_retire(t):
     t.notices.stop()
     with t.events_cond:
         t.events_cond.notify_all()
+    for pid, p in PROVIDERS.items():
+        if p.get("retire"):
+            try:
+                p["retire"](t)
+            except Exception:  # noqa: BLE001 — one driver's fault never keeps the rest
+                log(f"ERROR {t.id}: {pid}'s retire raised\n" + traceback.format_exc().rstrip())
     _poll_wakeup.set()
 
 
@@ -596,7 +618,19 @@ _BUDGET_REASON = ("a budget lives in the money document: pots[<pot id>].budget, 
                   "pots[<pot id>].route_budgets[<route id>] for one route")
 # The keys a class and a member may carry (§1.9: nothing is dropped or
 # ignored, so an unknown key, a typo included, is refused at PUT).
-_CLASS_KEYS = frozenset(("class", "display", "guidance", "request_kind", "order", "members", "onboarding"))
+_CLASS_KEYS = frozenset(("class", "display", "guidance", "request_kind", "order", "members",
+                         "onboarding"))
+# A driver may add a key of its own (providers.register_class_key), typed
+# and with a default; _class_keys() is the whole set.
+
+
+def _class_keys():
+    return _CLASS_KEYS | frozenset(CLASS_FIELDS)
+
+
+def _class_extras(c):
+    """A class's driver keys, each as given or its default."""
+    return {k: c.get(k, d) for k, (_, d) in CLASS_FIELDS.items()}
 # How a class's members are walked (_class_pointer, and the proxy's ranker):
 # "funding", the default, takes every included member before any paid one
 # (quota-model 50 §2.3); "priority" takes them in priority order, whatever
@@ -629,7 +663,13 @@ _HARNESS_ONLY_MEMBER_KEYS = ("harness", "account", "class", "mode", "effort")
 IMAGE_CLASS = "image"
 
 
-def _model_modality(provider, model):
+def _model_modality(provider, model, t=None):
+    """What a model makes: "chat" | "image" from the drivers' tables; for a
+    provider whose models are learnt at run time (modality_of), what tenant t
+    can see of it, None when that is unknown (no tenant, or no declaration)."""
+    hook = (PROVIDERS.get(provider) or {}).get("modality_of")
+    if hook is not None:
+        return hook(t, model) if t is not None else None
     return _MODEL_MODALITY.get((provider, model), "chat")
 
 
@@ -686,14 +726,16 @@ def _route_settings_error(s, where):
     return None
 
 
-def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
+def _class_error(c, seen, *, lan, check_guidance=True, strict=False, t=None):
     """Why this class config entry is invalid (a reason string), or None if it's
     fine. Validation is per-class so one bad entry never takes out the rest.
     strict (PUT/validate) also refuses keys whose meaning is retired or not yet
     built; the tolerant load warns about those in _normalize_classes instead,
     so a document written for the previous brain still loads its classes.
     lan: the document is the LAN tenant's, the only one that may carry
-    onboarding."""
+    onboarding. t: the tenant whose document it is, when known, so a model
+    learnt at run time (a driver's) is checked against what that tenant can
+    see; unknown is accepted."""
     if not isinstance(c, dict):
         return "not an object"
     name = str(c.get("class") or "")
@@ -712,8 +754,8 @@ def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
         for k in c:
             if k in _BUDGET_KEYS:
                 return f"{k} — {_BUDGET_REASON}"
-            if k not in _CLASS_KEYS:
-                return (f"unknown key {k!r} (a class carries {', '.join(sorted(_CLASS_KEYS))}; "
+            if k not in _class_keys():
+                return (f"unknown key {k!r} (a class carries {', '.join(sorted(_class_keys()))}; "
                         "pay and stop_at belong on a member)")
     if check_guidance:
         reason = _guidance_error(c.get("guidance"))
@@ -723,6 +765,9 @@ def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
     # Optional; absent = not offered.
     if "onboarding" in c and not isinstance(c["onboarding"], bool):
         return "onboarding must be a boolean"
+    for k, (typ, _) in CLASS_FIELDS.items():
+        if k in c and (not isinstance(c[k], typ) or (typ is not bool and isinstance(c[k], bool))):
+            return f"{k} must be a {'boolean' if typ is bool else typ.__name__}"
     rk = c.get("request_kind", "chat")
     if rk not in _REQUEST_KINDS:
         return f"request_kind must be one of {', '.join(_REQUEST_KINDS)}"
@@ -818,8 +863,8 @@ def _class_error(c, seen, *, lan, check_guidance=True, strict=False):
                 v = m.get(field)
                 if not isinstance(v, str) or not v.strip():
                     return f"{where}: {field} must be a non-empty string"
-            mod = _model_modality(m["provider"], m["model"])
-            if mod != rk:
+            mod = _model_modality(m["provider"], m["model"], t)
+            if mod is not None and mod != rk:
                 takes = f" ({', '.join(_image_models())})" if image else ""
                 return (f"{where}: {m['provider']}/{m['model']} serves {mod} requests; "
                         f"a class of request_kind {rk} takes {rk} models only{takes}")
@@ -913,7 +958,7 @@ def _normalize_classes(raw, warnings=None, *, lan):
         for k in c:
             if k == "lan_only":
                 warn(f"{c['class']}: {_LAN_ONLY_REASON} — ignored")
-            elif k not in _CLASS_KEYS and k not in _BUDGET_KEYS:
+            elif k not in _class_keys() and k not in _BUDGET_KEYS:
                 warn(f"{c['class']}: unknown key {k!r} ignored")
         if "onboarding" in c and not lan:
             warn(f"{c['class']}: {_ONBOARDING_MEMBER_REASON} — ignored")
@@ -989,7 +1034,7 @@ def _normalize_classes(raw, warnings=None, *, lan):
             out.append({"class": name, "display": str(c.get("display") or name),
                         "guidance": guidance, "request_kind": rk,
                         "order": c.get("order", "priority" if task else "funding"),
-                        "context_window": None,
+                        **_class_extras(c), "context_window": None,
                         "floor_member": None, "units": None, "members": members})
             continue
         # The governing window is min() over ALL members' effective windows —
@@ -1012,6 +1057,7 @@ def _normalize_classes(raw, warnings=None, *, lan):
                     "guidance": guidance,
                     "request_kind": rk,
                     "order": c.get("order", "funding"),
+                    **_class_extras(c),
                     "context_window": derived,
                     "floor_member": floor_id,
                     "units": units,
@@ -1101,7 +1147,7 @@ def _validate_classes_doc(t, doc):
             elif k not in ("classes", "lanes"):
                 errors.append(f"unknown top-level key {k!r} (a classes document has classes and lanes)")
     for i, c in enumerate(arr):
-        reason = _class_error(c, seen, lan=t.lan, strict=True)
+        reason = _class_error(c, seen, lan=t.lan, strict=True, t=t)
         if reason:
             ident = c.get("class") if isinstance(c, dict) else None
             where = f"classes[{i}]" + (f" ({ident!r})" if ident else "")
@@ -1271,7 +1317,8 @@ def _starter_pay(pay, provider):
 
 # What a starter copies, and nothing else: a key the strict PUT would refuse
 # (one a load only warned of) never reaches a member's document. onboarding is
-# the LAN tenant's mark and calibration_ref the operator's note.
+# the LAN tenant's mark and calibration_ref the operator's note. A driver's
+# class key (register_class_key) is each member's own choice, never copied.
 _STARTER_CLASS_KEYS = _CLASS_KEYS - {"onboarding", "members"}
 _STARTER_MEMBER_KEYS = _MEMBER_KEYS - {"calibration_ref"}
 _STARTER_LANE_KEYS = frozenset(("stop_at",))  # pay is translated apart
@@ -1344,7 +1391,7 @@ def _tenant_starter():
     return _starter(doc, live)
 
 
-def _catalog():
+def _catalog(t=None):
     """GET /classes/catalog: what a member may add to a ladder, derived from
     the LAN tenant's live classes (CLASSES-PLAN D4). lanes: each lane a rung
     of those classes rides, with the first such rung's model and
@@ -1353,7 +1400,9 @@ def _catalog():
     each in document order, with its context_window, anthropic_token_ratio,
     calibrated_at and modality (calibration_ref is the operator's note). Only
     what a member can connect: a lane when Claude accounts can be, a model
-    when its provider can be."""
+    when its provider can be. A provider whose models are learnt at run time
+    (a driver's `catalog`) lists what the requesting tenant t can see of
+    them, never the LAN tenant's rungs of it."""
     lan = _lan_tenant()
     with lan.plock:
         doc, classes = lan.classes_doc, lan.classes
@@ -1373,12 +1422,18 @@ def _catalog():
             if m["kind"] == "harness":
                 continue
             mid = _member_id(m)
-            if mid in models or not _connectable(m["provider"]):
+            if mid in models or not _connectable(m["provider"]) \
+                    or (PROVIDERS.get(m["provider"]) or {}).get("catalog"):
                 continue
             models[mid] = {"context_window": m["context_window"],
                            "anthropic_token_ratio": m["anthropic_token_ratio"],
                            "calibrated_at": m.get("calibrated_at"),
                            "modality": _model_modality(m["provider"], m["model"])}
+    for pid, p in sorted(PROVIDERS.items()):
+        if t is None or not p.get("catalog"):
+            continue
+        for entry in p["catalog"](t):
+            models.setdefault(f"{pid}/{entry['model']}", entry)
     return {"lanes": lanes, "models": models}
 
 
@@ -2408,7 +2463,7 @@ def _doc_snapshot(t, kind):
         with t.lock:
             roster = _account_roster(t, list(t.state.values()))
         with t.plock:
-            routes = _routes(t.classes, t.lane_settings, roster)
+            routes = _routes(t.classes, t.lane_settings, roster, t)
         errors, live = _money_problems(money, roster, routes)
         warnings += [f"dangling: {e}" for e in errors] + live
     return {"doc": doc, "revision": _doc_revision(doc),
@@ -2460,7 +2515,7 @@ def _doc_check(t, kind, doc):
             with t.lock:
                 roster = _account_roster(t, list(t.state.values()))
             with t.plock:
-                routes = _routes(t.classes, t.lane_settings, roster)
+                routes = _routes(t.classes, t.lane_settings, roster, t)
             errors, warnings = _money_problems(normalized, roster, routes)
         if errors:
             return errors, warnings, None, None
@@ -3838,6 +3893,10 @@ def dial_check(route, account, standing, pots, now, stale_max=None, ledger=None,
     if not standing or standing.get("as_of") is None:
         return _check("no", reason="unknown", until=(standing or {}).get("next_poll_at"),
                       basis="unknown")
+    own = _own_kind_row(standing)
+    if own is not None and own.get("dial_check"):
+        # A driver's own account kind: its standing is the driver's to judge.
+        return own["dial_check"](standing)
     stale_max = STALE_MAX if stale_max is None else stale_max
     if standing.get("kind") == "api" and (standing.get("allowance") or {}).get("open") is not True:
         return _api_check(route, account, standing, pots, now, stale_max, ledger, request)
@@ -3996,8 +4055,10 @@ def _reply_options(route, account, standing, c, pots, ledger, now, request=None)
     (§2.8 item 1): its money pot, where permitting, funding or enabling it
     would serve, raising each budget the route has reached on it (§1.9), and
     the allowance's events while the allowance is what holds it
-    (_event_options). Each names its action in words."""
-    if c["check"] != "no":
+    (_event_options). Each names its action in words. An account of a
+    driver's own kind offers none: nothing an owner pays or permits changes
+    what its driver judges."""
+    if c["check"] != "no" or _own_kind_row(standing) is not None:
         return []
     out = []
     rid = route["id"]
@@ -4162,7 +4223,8 @@ def _account_standing(t, name, res, provider, now):
                               # Not read yet, which is not "offers none" (69 §2.6).
                               "events": [],
                               "events_basis": {"state": "unread", "why": "no reading yet"}},
-                "money": {_money_pot(provider): {"open": None, "balance": None, "unit": None}},
+                "money": ({} if _money_pot(provider) is None else
+                          {_money_pot(provider): {"open": None, "balance": None, "unit": None}}),
                 "beside": [], "models": {}}
     if standing["as_of"] is None:
         prov_row = PROVIDERS.get(provider) or {}
@@ -4177,6 +4239,10 @@ def _account_standing(t, name, res, provider, now):
         return standing
     for k in ("kind", "source", "plan", "beside", "models"):
         standing[k] = rd.get(k, standing[k])
+    for k in (PROVIDERS.get(provider) or {}).get("standing_keys") or ():
+        # The driver's own facts, carried as it rendered them.
+        if k in rd:
+            standing[k] = copy.deepcopy(rd[k])
     # A reading with no allowance pot (an api account's money alone) was
     # read: it offers no reset, as its adapter's allowance would say.
     standing["allowance"]["events_basis"] = {"state": "none", "why": "no reset mechanism read"}
@@ -4302,7 +4368,8 @@ def _is_money_pot_id(pid, roster):
 def _money_pots(roster):
     """Every money pot id of every account: a subscription's credits, an api
     account's balance (_money_pot)."""
-    return sorted(f"{a}/{_money_pot(pv)}" for a, pv in roster.items())
+    return sorted(f"{a}/{_money_pot(pv)}" for a, pv in roster.items()
+                  if _money_pot(pv) is not None)
 
 
 # ---- the route registry (quota-model 50 §1.1, §1.9) ----------------------------
@@ -4318,17 +4385,20 @@ def _pay_pots(pay, roster):
     out = []
     for p in pay:
         prov, pot = _split_pot(p)
-        each = ([f"{a}/{_money_pot(pv)}" for a, pv in sorted(roster.items()) if pv == prov]
+        each = ([f"{a}/{_money_pot(pv)}" for a, pv in sorted(roster.items())
+                 if pv == prov and _money_pot(pv) is not None]
                 if pot == PAY_ALL else [p])
         out += [x for x in each if x not in out]
     return out
 
 
-def _routes(classes, lane_settings, roster):
+def _routes(classes, lane_settings, roster, t=None):
     """{route id: route} for every class member and every bare lane. A route's
     pay is exact pot ids (a "<provider>/*" expanded against this roster);
     pay_declared is what the document says, which _route_setting_issues
-    checks."""
+    checks. A provider member's accounts are every roster account of its
+    provider, or, for a driver with `route_accounts`, the ones it names of
+    those for tenant t's class and member, in its order."""
     anth = sorted(n for n, pv in roster.items()
                   if pv == "anthropic" or (PROVIDERS.get(pv) or {}).get("lanes"))
     out = {}
@@ -4349,6 +4419,9 @@ def _routes(classes, lane_settings, roster):
                 # provider scopes to that model binds it (O-D7), no other.
                 lane, prov, scope = None, m["provider"], m["model"]
                 accts = sorted(n for n, pv in roster.items() if pv == prov)
+                pick = (PROVIDERS.get(prov) or {}).get("route_accounts")
+                if pick is not None:
+                    accts = list(pick(t, c, m, accts)) if t is not None else []
             rid = f"{c['class']}/{mid}"
             route_entry = {"id": rid, "kind": "member", "class": c["class"], "member": mid,
                            "lane": lane, "provider": prov, "scope": scope, "accounts": accts,
@@ -4406,9 +4479,13 @@ def _route_setting_issues(route, roster, standings):
                 out.append(("error", f"pay {pid!r}: {acct}'s accounts can never back a route of "
                                      f"{route['provider']}"))
             continue
-        if pot != _money_pot(roster.get(acct, route["provider"])):
+        own = _money_pot(roster.get(acct, route["provider"]))
+        if own is None:
+            out.append(("error", f"pay {pid!r}: {acct}'s account has no money pot (nothing "
+                                 "pays for what it serves)"))
+        elif pot != own:
             out.append(("error", f"pay {pid!r}: not a money pot (an account's money pot is "
-                                 f"{acct}/{_money_pot(roster.get(acct, route['provider']))})"))
+                                 f"{acct}/{own})"))
         elif acct not in roster:
             out.append(("dangling", f"pay {pid!r}: unknown pot (no account {acct!r})"))
         elif roster[acct] != route["provider"]:
@@ -4443,7 +4520,7 @@ def _settings_problems(t, classes, lane_settings):
     now = time.time()
     roster, _, _, standings = _decision_view(t, snap, now)  # what the document's warnings read
     errors, warnings = [], []
-    routes = _routes(classes, lane_settings, roster)
+    routes = _routes(classes, lane_settings, roster, t)
     for rid, route in routes.items():
         for sev, msg in _route_setting_issues(route, roster, standings):
             if sev == "error":
@@ -4604,7 +4681,7 @@ def _settings_ctx(t, snap, now, classes, lane_settings, money):
     and everything rendered from it alone (the window gauges,
     account_health), stays the poll's."""
     roster, snap, by_name, standings = _decision_view(t, snap, now)
-    routes = _routes(classes, lane_settings, roster)
+    routes = _routes(classes, lane_settings, roster, t)
     ledger = _ledger_payload(t, now, roster, money)
     checks = {rid: {a: dial_check(rt, a, standings[a], money["pots"], now, ledger=ledger)
                     for a in rt["accounts"]}
@@ -6019,6 +6096,8 @@ REPORT_RESET_SLACK_S = 600  # the proxy's recResetSlack: one period's reset, rea
 # that closes the account itself on that refusal holds it for the same
 # minute, from just after its report, so its closure is the hold that binds.
 UNREAD_SHUT_S = 60
+# A driver's own kinds (providers.REPORT_KINDS) are taken beside these, each
+# by its driver's `report` hook.
 _REPORT_KINDS = ("reading", "refusal", "ledger", "served")
 _REPORT_WINDOW_KEYS = frozenset(("id", "kind", "account", "read_at", "window", "used_pct",
                                  "resets_at"))
@@ -6143,7 +6222,7 @@ def _report_event(t, ev, roster, by_name, now, reporter=None):
     if not isinstance(ev, dict):
         return "refused", "an event is an object"
     kind = ev.get("kind")
-    if kind not in _REPORT_KINDS:
+    if kind not in _REPORT_KINDS and kind not in REPORT_KINDS:
         return "refused", f"unknown kind {kind!r}"
     if kind == "ledger":
         # The entry's own fields; its `at` is its time, so no read_at rule.
@@ -6162,6 +6241,11 @@ def _report_event(t, ev, roster, by_name, now, reporter=None):
                            f"(more than {REPORT_AHEAD_S}s)")
     if kind == "served":
         return _report_served(t, ev, acct, roster[acct], reporter)
+    if kind in REPORT_KINDS:
+        row = PROVIDERS.get(roster[acct]) or {}
+        if kind not in (row.get("report_kinds") or ()) or not row.get("report"):
+            return "refused", f"{acct} is not an account that takes a {kind} report"
+        return row["report"](t, ev, acct, roster[acct], reporter)
     res = by_name.get(acct) or {}
     rd, good = res.get("reading"), res.get("good_ts")
     prov_row = PROVIDERS.get(roster[acct]) or {}
@@ -6290,6 +6374,8 @@ def _report_credits(t, ev, acct, provider, rd, measured, good, at, now):
     if bad:
         return "refused", f"unknown key(s) {bad}"
     pot = _money_pot(provider)
+    if pot is None:
+        return "refused", f"{acct} has no money pot"
     if ev.get("pot") != pot:
         return "refused", (f"unknown pot {ev.get('pot')!r} on {acct}: a reading carries only "
                            f"its money pot, {pot!r}")
@@ -6560,11 +6646,9 @@ def _served_problem(ev):
     missing = sorted(_SERVED_KEYS - set(ev))
     if missing:
         return f"missing key(s) {missing}"
-    boot, seq = ev["boot"], ev["seq"]
-    if not (isinstance(boot, str) and 0 < len(boot) <= 200):
-        return "boot must be a string of 1-200 chars"
-    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
-        return "seq must be an integer >= 1"
+    why = _served_seq_problem(ev["boot"], ev["seq"])
+    if why:
+        return why
     if not (isinstance(ev["model"], str) and 0 < len(ev["model"]) <= 200):
         return "model must be a string of 1-200 chars"
     if ev["speed"] is not None and ev["speed"] not in SERVED_SPEEDS:
@@ -6660,6 +6744,32 @@ def _report_served(t, ev, acct, provider=None, reporter=None):
         _sizing_leave(t)
 
 
+def _served_seq_problem(boot, seq):
+    """Why a counted event's boot and seq are malformed, or None."""
+    if not (isinstance(boot, str) and 0 < len(boot) <= 200):
+        return "boot must be a string of 1-200 chars"
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        return "seq must be an integer >= 1"
+    return None
+
+
+def _served_seq_take(t, boot, seq):
+    """Count one counted event's place in its proxy boot's sequence: the seqs
+    it skipped are events lost on the way (seq_missing). The proxy numbers
+    every counted event it reports to a tenant from one counter (a served
+    event, a driver's own kind), so each kind's handler takes its seq here.
+    Caller holds t.served_lock."""
+    # A boot first heard from counts no gap: what it sent before is
+    # indistinguishable from what it sent before this brain started.
+    boots = t.served["boots"]
+    last = boots.pop(boot, None)
+    if last is not None and seq > last + 1:
+        t.served["seq_missing"] += seq - last - 1
+    boots[boot] = seq if last is None else max(last, seq)
+    while len(boots) > SERVED_BOOTS_MAX:
+        boots.popitem(last=False)
+
+
 def _report_served_counted(t, ev, acct, provider, reporter, usd, unpriced, speed, tier, bound):
     with t.served_lock:
         ids = t.served["ids"]
@@ -6669,15 +6779,7 @@ def _report_served_counted(t, ev, acct, provider, reporter, usd, unpriced, speed
         ids[ev["id"]] = None
         while len(ids) > SERVED_IDS_MAX:
             ids.popitem(last=False)
-        # A boot first heard from counts no gap: what it sent before is
-        # indistinguishable from what it sent before this brain started.
-        boots, boot, seq = t.served["boots"], ev["boot"], ev["seq"]
-        last = boots.pop(boot, None)
-        if last is not None and seq > last + 1:
-            t.served["seq_missing"] += seq - last - 1
-        boots[boot] = seq if last is None else max(last, seq)
-        while len(boots) > SERVED_BOOTS_MAX:
-            boots.popitem(last=False)
+        _served_seq_take(t, ev["boot"], ev["seq"])
         t.served["events"][acct] = t.served["events"].get(acct, 0) + 1
         t.served["head_at"][acct] = max(t.served["head_at"].get(acct, 0.0), float(ev["head_at"]))
         if usd is not None:
@@ -12092,7 +12194,8 @@ def reports_post(t, events, reporter, now):
             + (f"; {'; '.join(trouble[:5])}" + (f"; +{len(trouble) - 5} more" if len(trouble) > 5 else "")
                if trouble else ""))
     decisive = sum(1 for ev, r in zip(events, results)
-                   if r["result"] == "applied" and ev.get("kind") != "served")
+                   if r["result"] == "applied" and ev.get("kind") != "served"
+                   and ev.get("kind") not in REPORT_KINDS)
     return {"results": results, "seq": seq}, decisive
 
 
@@ -12777,7 +12880,10 @@ def _poll_pass(t):
                 res["good_ts"] = prev.get("good_ts")
                 res["stale"] = 1
             else:
-                res["good_ts"] = res["ts"] if res["ok"] else (prev or {}).get("good_ts")
+                # A driver that renders a fact pushed to it says when that
+                # fact was true: its own good_ts.
+                res["good_ts"] = (res.get("good_ts") or res["ts"]) if res["ok"] \
+                    else (prev or {}).get("good_ts")
                 res["stale"] = 0 if res["ok"] else 1
             t.state[name] = res
 
@@ -12785,7 +12891,8 @@ def _poll_pass(t):
             polled = True
             with t.poll_health_lock:
                 fails[name] = 0
-                schedule[name] = now + POLL_INTERVAL
+                schedule[name] = now + ((is_provider and PROVIDERS[provider_dispatch[name][0]]
+                                         .get("poll_interval")) or POLL_INTERVAL)
             log(f"{t.id}: {res.get('email') or name}: {line}")
             try:
                 _sizing_poll(t, name, res)  # poll-sized limits (quota-model 66 §7)
@@ -12907,6 +13014,9 @@ def _auth_providers_payload(t, now):
         out[pid] = {"kind": a["kind"], "label": a["label"],
                     "custody": a["custody"], "enroll": a["enroll"],
                     "accounts": a["status"](t, now)}
+        if isinstance(a.get("remove"), str):
+            # Removed elsewhere: the words that say where.
+            out[pid]["remove"] = a["remove"]
     return {"providers": out}
 
 
@@ -13901,6 +14011,34 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             _events_mark(self.tenant)
 
+    def do_PATCH(self):  # noqa: N802
+        self._bind()
+        try:
+            if not self._driver_route("PATCH", urlparse(self.path)):
+                self._drain_body()
+                self.send_response(404)
+                self.end_headers()
+        finally:
+            _events_mark(self.tenant)
+
+    def _driver_route(self, method, parsed):
+        """Serve a route a driver registered (register_route), under this
+        request's tenant or, with none bound, at the root -> handled? A /t/
+        path naming no tenant is the core's 404, never a root route."""
+        if self.tenant is None:
+            if parsed.path.startswith("/t/"):
+                return False
+            handler, params = find_route(ROOT_ROUTES, method, self.tpath)
+            if handler is None:
+                return False
+            handler(self, parsed, **params)
+            return True
+        handler, params = find_route(ROUTES, method, self.tpath)
+        if handler is None:
+            return False
+        handler(self.tenant, self, parsed, **params)
+        return True
+
     def _get(self):
         parsed = self._bind()
         path = self.tpath
@@ -13914,6 +14052,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._tenants_get()
             if path == "/tenants/events":
                 return self._tenants_events()
+            if self._driver_route("GET", parsed):
+                return
             self.send_response(404)
             self.end_headers()
             return
@@ -13952,9 +14092,7 @@ class Handler(BaseHTTPRequestHandler):
             self._classes_catalog()
         elif path == "/classes/starter":
             self._classes_starter(t)
-        elif ("GET", path) in ROUTES:
-            ROUTES[("GET", path)](t, self, parsed)
-        else:
+        elif not self._driver_route("GET", parsed):
             self.send_response(404)
             self.end_headers()
 
@@ -13973,6 +14111,8 @@ class Handler(BaseHTTPRequestHandler):
         if t is None:
             if parsed.path.startswith("/t/"):
                 return self._no_tenant(drain=True)
+            if self._driver_route("POST", parsed):
+                return
             self._drain_body()
             self.send_response(404)
             self.end_headers()
@@ -13999,6 +14139,8 @@ class Handler(BaseHTTPRequestHandler):
             self._recheck(parsed)
         elif path == "/sizing/burn":
             self._burn_import()
+        elif self._driver_route("POST", parsed):
+            pass
         else:
             # Same rule as do_PUT's fallthrough: a typo'd POST path arrives
             # with a JSON body, and closing with it unread RSTs the 404 off
@@ -14021,6 +14163,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._doc_put(path[1:])
         elif path == "/probes/schedule":
             return self._probes_schedule_put()
+        if self._driver_route("PUT", parsed):
+            return
         self._drain_body()
         self.send_response(404)
         self.end_headers()
@@ -14034,6 +14178,8 @@ class Handler(BaseHTTPRequestHandler):
             mt = re.match(r"^/tenants/([^/]+)$", path)
             if mt:
                 return self._tenants_delete(mt.group(1))
+        if self._driver_route("DELETE", parsed):
+            return
         self._drain_body()
         self.send_response(404)
         self.end_headers()
@@ -14348,6 +14494,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "providers": sorted(k for k, v in PROVIDERS.items()
                                                         if v.get("auth"))})
         body = self._read_json_body() or {}
+        if not callable(auth.get(step)):
+            # A flow the brain does not drive: its record says, in words,
+            # where it is done instead.
+            if isinstance(auth.get(step), str):
+                return self._json(409, {"error": auth[step]})
+            return self._json(404, {"error": f"{pid} has no {step} step"})
         if step == "remove":
             return self._auth_remove(t, pid, auth, body)
         if step == "begin":
@@ -14585,10 +14737,12 @@ class Handler(BaseHTTPRequestHandler):
         """GET /classes/catalog: what this tenant may add to a ladder (_catalog),
         {lanes: {<lane>: {model, context_window}}, models: {"<provider>/<model>":
         {context_window, anthropic_token_ratio, calibrated_at, modality}}}, the
-        same for every tenant. Key-guarded like the documents."""
+        same for every tenant but for the models a driver learns at run
+        time (its catalog), which are this tenant's view. Key-guarded like
+        the documents."""
         if not self._guard():
             return
-        self._json(200, _catalog())
+        self._json(200, _catalog(self.tenant))
 
     def _classes_starter(self, t):
         """GET /classes/starter: the document a member made now would start

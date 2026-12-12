@@ -21,7 +21,6 @@ services:
       SWITCH_CREDS_DIR: /creds
       SWITCH_CREDS_KEY_FILE: /creds/key
       SWITCH_KEY_FILE: /creds/switch_key
-      LOCAL_UPSTREAM: ${LOCAL_UPSTREAM:-}
     volumes:
       - data:/creds
     extra_hosts:
@@ -41,7 +40,6 @@ services:
       SWITCH_CLIENT_SECRET_FILE: /creds/client_secret
       SWITCH_CLASS_STATE_FILE: /creds/proxy/class-rows.json
       SWITCH_CLIENT_BASE_URL: http://127.0.0.1:8787
-      SWITCH_LOCAL_UPSTREAM: ${LOCAL_UPSTREAM:-}
     volumes:
       - data:/creds
     extra_hosts:

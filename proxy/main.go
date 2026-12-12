@@ -39,7 +39,6 @@
 //	SWITCH_KEY / _FILE      shared secret for the brain's credential endpoints
 //	SWITCH_429_COOLDOWN     seconds a 429'd account is skipped (default 300)
 //	SWITCH_INJECT_TOKEN_FILE  manual override: force this token on /v1 (test hook)
-//	SWITCH_LOCAL_UPSTREAM   a llama-server, provider "local" (#135; unset or "off": no provider)
 //	SWITCH_CLIENT_MODELS_CACHE  picker cache path override ("off" disables; default ~/.claude/cache/gateway-models.json)
 //	SWITCH_CLIENT_BASE_URL  baseUrl written into the picker cache (default http://<listen>)
 //	SWITCH_CLIENT_SECRET / _FILE  client gate (#35): when set, EVERY request except
@@ -107,13 +106,6 @@ var (
 	injectFile     string
 	forcedCooldown = 300 * time.Second // how long a 429'd account is skipped
 
-	// Local model runtime (llama-server's Anthropic-compatible API,
-	// #135). A STATIC provider like kimi: reached only as a member of a workload
-	// class (the `local` class, claude-local), never by an id of its own. No
-	// bearer: the wire strips the client's credentials. SWITCH_LOCAL_UPSTREAM
-	// sets it; unset, "off" or "0" leaves it out of the table.
-	localUpstream = ""
-
 	// Hosted direct providers (see the direct-providers section). Set from env in
 	// main(). No key lives here: each tenant's is its brain's (bearerWire).
 	// kimiUpstream is Kimi-for-Coding's (sk-kimi-*) unless SWITCH_KIMI_UPSTREAM
@@ -143,9 +135,9 @@ var (
 //
 // A direct provider is a non-Anthropic upstream: the request's model id is rewritten
 // to the upstream's own id, and the provider's WIRE (#41, wire.go) does the rest —
-// strip Anthropic auth for an open runtime like llama-server, inject the provider's own key
-// for a hosted one, or translate both directions for an upstream that doesn't speak
-// Anthropic Messages at all. The core routes on the provider and never branches on
+// inject the provider's own key for a hosted one, translate both directions for an
+// upstream that doesn't speak Anthropic Messages at all, or hand the hop to a
+// connection the upstream itself opened (a machine, household). The core routes on the provider and never branches on
 // which protocol that is.
 //
 // No provider claims an id of its own: every one (local, kimi, gpt, runway) is
@@ -200,7 +192,7 @@ const (
 )
 
 type provider struct {
-	name   string   // "local" | "kimi" | "gpt" | "runway" — the class member's provider
+	name   string   // "kimi" | "gpt" | "runway" | "machine" — the class member's provider
 	target *url.URL // parsed upstream
 	wire   wire     // how this upstream is spoken to (#41: auth + any translation)
 }
@@ -217,12 +209,15 @@ type providerSpec struct {
 	build   func() *provider
 }
 
-// providerSpecs is every edition provider, in table order after local and kimi.
+// providerSpecs is every edition provider, in table order after kimi and gpt.
 var providerSpecs []providerSpec
 
-// hostedProviderNames are the providers buildHandler constructs itself;
-// providerSpecs name the rest.
-var hostedProviderNames = []string{"local", "kimi", "gpt"}
+// hostedProviderNames are the providers buildHandler constructs itself
+// (providerSpecs name the rest), and `local`: a retired provider whose
+// deleted `claude-local-<tag>` picker ids still arrive from caches with no
+// TTL, and must keep refusing rather than ride to api.anthropic.com. The
+// namespace is about stale ids, not providers.
+var hostedProviderNames = []string{"kimi", "gpt", "local"}
 
 // hostedProviderNamespace reports whether model sits in a hosted provider's
 // former picker namespace, "claude-<provider>-…" (claude-kimi-k3,
@@ -272,7 +267,7 @@ func directProvidersStatus() []map[string]any {
 
 // providerEffortReaches follows provider identity, just like startup's wire
 // selection: gpt uses codexWire, which translates the client's effort setting;
-// kimi uses bearerWire and local uses localWire, neither of which applies it.
+// kimi's bearerWire and a machine's wire do not apply it.
 func providerEffortReaches(name string) bool {
 	return name == "gpt"
 }
@@ -1423,8 +1418,8 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return out, nil
 	}
 	// A pass-through wire may still reshape a refusal into the Anthropic
-	// contract (local: llama-server's over-window 400, wire.go); bearer and
-	// runway return resp as is. Only when the served hop IS that provider's: a
+	// contract (a machine's over-window error, machine_wire_household.go);
+	// bearer and runway return resp as is. Only when the served hop IS that provider's: a
 	// provider→anthropic cross does not re-stamp info (rebuildForMember).
 	if info.wire != nil && info.upstream != nil && hop.URL != nil && hop.URL.Host == info.upstream.Host {
 		resp = info.wire.translate(resp, info)
@@ -1782,8 +1777,10 @@ func (t *failoverTransport) tripHop(req *http.Request) (*http.Response, error) {
 				return resp, nil
 			}
 		}
-		if tw, ok := info.wire.(tripWire); ok && info.wire.owns(req) && info.imageModel != "" {
-			return tw.trip(req, info)
+		if tw, ok := info.wire.(tripWire); ok && info.wire.owns(req) {
+			if ct, chat := info.wire.(chatTripWire); info.imageModel != "" || (chat && ct.tripsChat()) {
+				return tw.trip(req, info)
+			}
 		}
 	}
 	resp, err := t.base.RoundTrip(req)
@@ -1860,13 +1857,6 @@ func main() {
 	}
 	if v := strings.TrimRight(os.Getenv("ANTHROPIC_UPSTREAM"), "/"); v != "" {
 		upstream = v // override for tests (mock upstream); defaults to api.anthropic.com
-	}
-	if v := strings.TrimRight(os.Getenv("SWITCH_LOCAL_UPSTREAM"), "/"); v != "" {
-		if strings.EqualFold(v, "off") || v == "0" {
-			localUpstream = ""
-		} else {
-			localUpstream = v
-		}
 	}
 	// Hosted direct providers (Kimi/GPT). Neither holds a key: each tenant's
 	// credential is its brain's. "off" disables a provider.
@@ -2249,12 +2239,9 @@ func buildHandlers() (gated, core http.Handler) {
 
 	// Build the direct-provider table from env (rebuilt on every buildHandler so tests
 	// that flip the globals get a clean table). Each is enabled only when configured:
-	// local by its upstream, kimi by its key, gpt by its upstream, an edition's
-	// (providerSpecs) by its own.
+	// kimi by its key, gpt by its upstream, an edition's (providerSpecs) by its
+	// own.
 	providers = nil
-	if t := parseDirectTarget("SWITCH_LOCAL_UPSTREAM", localUpstream); t != nil {
-		providers = append(providers, &provider{name: "local", target: t, wire: localWire{}})
-	}
 	if t := parseDirectTarget("SWITCH_KIMI_UPSTREAM", kimiUpstream); t != nil {
 		providers = append(providers, &provider{name: "kimi", target: t, wire: bearerWire{}})
 	}

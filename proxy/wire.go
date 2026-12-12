@@ -3,12 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strconv"
 	"time"
 )
 
@@ -120,9 +116,28 @@ func wireFor(req *http.Request) wire {
 // loudly beats silently sending an unauthenticated request to a paid upstream.
 func wireOf(p *provider) wire {
 	if p == nil || p.wire == nil {
-		return localWire{}
+		return stripWire{}
 	}
 	return p.wire
+}
+
+// stripWire is the wire of a provider row that has none: it strips the
+// client's credentials and sends nothing of its own. Only wireOf's display
+// paths reach it; the request path reads p.wire directly.
+type stripWire struct{}
+
+func (stripWire) authLabel() string                                       { return "strip" }
+func (stripWire) name() string                                            { return "strip" }
+func (stripWire) owns(*http.Request) bool                                 { return false }
+func (stripWire) reauth(*http.Request) bool                               { return false }
+func (stripWire) translate(resp *http.Response, _ reqInfo) *http.Response { return resp }
+func (stripWire) prepare(info *reqInfo, body []byte, _ string) string {
+	info.body = body
+	return ""
+}
+func (stripWire) apply(out *http.Request, _ reqInfo) {
+	out.Header.Del("Authorization")
+	out.Header.Del("X-Api-Key")
 }
 
 // ---- pass-through wires ----
@@ -192,100 +207,6 @@ func (w bearerWire) apply(out *http.Request, info reqInfo) {
 	out.Header.Set("Authorization", "Bearer "+info.token)
 }
 
-// localWire is a llama-server (#135): an open runtime with no auth
-// at all. The client's bearer has no business there and must never leak.
-//
-// Its one translation is the over-window refusal. llama-server refuses a prompt
-// longer than the slot's context with its own envelope and wording, and Claude
-// Code compacts and retries only on Anthropic's: a 400 invalid_request_error
-// whose message reads "prompt is too long". translate rewrites that refusal and
-// passes everything else through as sent.
-type localWire struct{}
-
-func (localWire) authLabel() string         { return "strip" }
-func (localWire) name() string              { return "local" }
-func (localWire) owns(*http.Request) bool   { return false }
-func (localWire) reauth(*http.Request) bool { return false }
-
-func (localWire) prepare(info *reqInfo, body []byte, _ string) string {
-	info.body = stripGeminiThinkingBlocks(body)
-	return ""
-}
-
-func (localWire) apply(out *http.Request, _ reqInfo) {
-	out.Header.Del("Authorization")
-	out.Header.Del("X-Api-Key")
-}
-
-// llama-server b12110's two over-window messages (tools/server/server-context.cpp,
-// update_slots): the first when the prompt cannot be truncated, the second when
-// it can but still does not fit. Both carry type exceed_context_size_error.
-var llamaOverWindow = []*regexp.Regexp{
-	regexp.MustCompile(`^request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\), try increasing it$`),
-	regexp.MustCompile(`^input \((\d+) tokens\) is larger than the max context size \((\d+) tokens\)\. skipping$`),
-}
-
-// translate turns llama-server's over-window 400 into Anthropic's own:
-//
-//	{"error":{"code":400,"message":"request (N tokens) exceeds ...","type":"exceed_context_size_error","n_prompt_tokens":N,"n_ctx":M}}
-//	→ {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: N tokens > M maximum"}}
-//
-// llama-server sends it as a plain JSON 400 whether or not the client asked to
-// stream (the first result of a stream is answered unstreamed when it is an
-// error, and the context check runs before any token), and the router passes
-// the child's status and body through. Anything else is returned untouched.
-func (localWire) translate(resp *http.Response, _ reqInfo) *http.Response {
-	if resp == nil || resp.StatusCode != http.StatusBadRequest || resp.Body == nil {
-		return resp
-	}
-	original := resp.Body
-	const limit = 64 << 10
-	raw, err := io.ReadAll(io.LimitReader(original, limit+1))
-	if err != nil {
-		resp.Body = &noteReplayBody{Reader: bytes.NewReader(raw), Closer: original, err: err}
-		return resp
-	}
-	if len(raw) > limit {
-		resp.Body = hpRestoreBody(raw, original)
-		return resp
-	}
-	n, m, ok := llamaOverWindowCounts(raw)
-	if !ok {
-		resp.Body = &noteReplayBody{Reader: bytes.NewReader(raw), Closer: original}
-		return resp
-	}
-	_ = original.Close()
-	body, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{
-		"type":    "invalid_request_error",
-		"message": fmt.Sprintf("prompt is too long: %d tokens > %d maximum", n, m),
-	}})
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	resp.Header.Set("Content-Type", "application/json")
-	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	resp.Header.Del("Content-Encoding")
-	resp.TransferEncoding = nil
-	return resp
-}
-
-// llamaOverWindowCounts takes both counts from the two pinned messages only.
-func llamaOverWindowCounts(raw []byte) (n, m int, ok bool) {
-	var env struct {
-		Error struct{ Type, Message string }
-	}
-	if json.Unmarshal(raw, &env) != nil || env.Error.Type != "exceed_context_size_error" {
-		return 0, 0, false
-	}
-	for _, re := range llamaOverWindow {
-		if g := re.FindStringSubmatch(env.Error.Message); g != nil {
-			n, en := strconv.Atoi(g[1])
-			m, em := strconv.Atoi(g[2])
-			return n, m, en == nil && em == nil && n > 0 && m > 0
-		}
-	}
-	return 0, 0, false
-}
-
 // hpRestoreBody puts the bytes already read back in front of whatever is left,
 // so a bail-out is indistinguishable from never having looked. Close still
 // closes the real body.
@@ -305,6 +226,12 @@ func (b *hpRestoredBody) Close() error               { return b.c.Close() }
 // hands it the built hop, and it answers with the response the router reads.
 type tripWire interface {
 	trip(req *http.Request, info reqInfo) (*http.Response, error)
+}
+
+// A tripWire is tripped for its image hops; one whose chat hops are not one
+// HTTP exchange either says so with tripsChat.
+type chatTripWire interface {
+	tripsChat() bool
 }
 
 // hopBounded is a wire whose hop, for some requests, has a deadline of its

@@ -352,9 +352,7 @@ func TestLoadClassRowsStateTolerant(t *testing.T) {
 func TestE2EClassBootFromLastGoodBrainDown(t *testing.T) {
 	env, restore := newE2E(t)
 	defer restore()
-	oldLocal := localUpstream
-	localUpstream = ""
-	t.Cleanup(func() { localUpstream = oldLocal; providers = nil })
+	t.Cleanup(func() { providers = nil })
 
 	path := filepath.Join(t.TempDir(), "class-rows.json")
 	tomb := registryEntry{Name: "helpdesk", Type: "class", Class: "helpdesk", ContextWindow: 200000}
