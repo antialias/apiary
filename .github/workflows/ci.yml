@@ -1,5 +1,5 @@
-# ci: the two suites and the compose smoke test (smoke/run.sh), on every push and pull request.
-# Published from a private trunk with the rest of proxy/ and brain/; an edit here is overwritten
+# ci: the three suites and the compose smoke test (smoke/run.sh), on every push and pull request.
+# Published from a private trunk with the rest of proxy/, brain/ and image-host/; an edit here is overwritten
 # by the next publish.
 name: ci
 
@@ -36,6 +36,20 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 test_exporter.py
+
+  image-host:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: image-host
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The versions ComfyUI's Windows portable build carries, which the host runs on.
+      - run: pip install pillow==13.0.0 aiohttp==3.14.5
+      - run: python3 -m unittest
 
   compose-smoke:
     runs-on: ubuntu-latest
