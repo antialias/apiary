@@ -101,6 +101,33 @@ def new_tenant(name="other", lan=False, tap="metadata"):
     return t
 
 
+class Clock:
+    """The clock in a test's hand (mock_clock). time.time() reads it. Held, it
+    moves only when the test moves it; running, real time passes on it as
+    well, for code that sleeps or waits on another thread."""
+
+    def __init__(self, at, running=False):
+        self.at, self.running, self.since = float(at), running, time.monotonic()
+
+    def __call__(self):
+        return self.at + (time.monotonic() - self.since if self.running else 0.0)
+
+    def advance(self, seconds):
+        self.at += seconds
+
+
+def mock_clock(test, at, running=False):
+    """Put the process on a Clock that starts at `at`, for the rest of
+    `test`: the brain and the fixtures read time.time(), so what a test finds
+    no longer depends on when it runs. A test whose answer changes with the
+    hour, the day or a fixture's dates starts one before it makes its state."""
+    clock = Clock(at, running)
+    p = mock.patch.object(time, "time", clock)
+    p.start()
+    test.addCleanup(p.stop)
+    return clock
+
+
 # The account loop's accounts: the subscription driver's store for T, name ->
 # token facts. gen_preferred_c2.py (the proxy's fixture generator) reaches it here.
 ACCOUNTS = psub._st(T).creds
@@ -2463,6 +2490,9 @@ class TestEventStream(HTTPBase):
         super().tearDownClass()
 
     def setUp(self):
+        # A minute and a half before an hour's turn, the clock held: what is
+        # published follows the state, and the clock only where a test moves it.
+        self.clock = mock_clock(self, D0 + 11 * HOUR - 90)
         reset(acct(ACCT_A, 30), acct(ACCT_B, 45))
         ex.compute_preferred(T)
         ex._events_publish(T)  # the document for this state is the published one
@@ -2517,13 +2547,8 @@ class TestEventStream(HTTPBase):
     def test_no_change_publishes_nothing(self):
         seq, _ = self.published()
         self.assertFalse(ex._events_publish(T), "same state, same document")
-        later = time.time() + 60
-        # A render in a new hour adds a bucket to the burn's history (fleet.*.burn.history.hours),
-        # which is a change, so the minute is checked only when it stays inside the hour
-        # (test_the_burn_now_a_bare_horizon_and_the_valuations_are_clock_only allows the same).
-        if int(later // HOUR) == int((later - 60) // HOUR):
-            with mock.patch("time.time", return_value=later):
-                self.assertFalse(ex._events_publish(T), "only the clock moved")
+        self.clock.advance(60)
+        self.assertFalse(ex._events_publish(T), "only the clock moved")
         self.assertEqual(self.published()[0], seq)
         # End to end: a recompute that moves nothing reaches the stream as a keepalive.
         with mock.patch.object(ex, "EVENTS_KEEPALIVE_S", 0.5):
@@ -2533,6 +2558,15 @@ class TestEventStream(HTTPBase):
             ex.compute_preferred(T)
             self.assertEqual(s.event(), {"comment": "keepalive"})
         self.assertEqual(self.published()[0], seq)
+
+    def test_an_hours_turn_publishes(self):
+        # A render in a new hour adds the hour to the burn's history
+        # (fleet.*.burn.history.hours, 69 §4.2): a change, where the minute
+        # before it (test_no_change_publishes_nothing) was none.
+        seq, _ = self.published()
+        self.clock.advance(120)
+        self.assertTrue(ex._events_publish(T), "the burn history's new hour")
+        self.assertGreater(self.published()[0], seq)
 
     def test_where_dirty_is_marked(self):
         # A request marks once it is answered, so each check waits for the
@@ -3160,6 +3194,25 @@ def fleet_clean(fleet):
     """A figure without its clock-only fields (PREFERRED_CLOCK_ONLY: the burn
     and the forecast, quota-model 69 §6.1), as the publisher compares it."""
     return ex._strip_clock_only({"fleet": copy.deepcopy(fleet)})["fleet"]
+
+
+def fleet_changes(a, b):
+    """The fields that differ between two documents' fleets once the
+    clock-only ones are gone, each named from its row down (the proxy's row or
+    a selection's): {"burn.history.hours", ...}."""
+    def leaves(node, path=()):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from leaves(v, path + (k,))
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                yield from leaves(v, path + (i,))
+        else:
+            yield path, node
+    fa, fb = (dict(leaves(fleet_clean(doc["fleet"]))) for doc in (a, b))
+    gone = object()
+    return {".".join(str(k) for k in path[2 if path[0] == "selections" else 1:])
+            for path in set(fa) | set(fb) if fa.get(path, gone) != fb.get(path, gone)}
 
 
 def fleet_view(windows, providers=None):
@@ -14235,23 +14288,54 @@ class TestFleetDocument(SizingBase):
         self.assertEqual((f["accounts"][ACCT_A]["room"], f["accounts"][ACCT_A]["refused"]),
                          (900.0, None), "a model limit does not bind the whole proxy")
 
-    def test_two_renders_a_minute_apart(self):
+    def a_minute_apart(self, at):
+        """Two renders a minute apart by a brain that began at `at`: the
+        clock is held (mock_clock) from before its readings are taken, so the
+        minute is all that passes."""
+        clock = mock_clock(self, at)
+        reset_sizing()
+        reset(acct(ACCT_A, 10.0), gpt_result(), kimi_result())
+        ex.compute_preferred(T)
+        with mock.patch.object(ex, "_sizing_fleet_view", return_value=self.view()):
+            a = ex._preferred_payload(T)
+            clock.advance(60)
+            b = ex._preferred_payload(T)
+        return a, b
+
+    def test_a_minute_inside_an_hour_moves_nothing(self):
         # fleet flips only by a rule (a reset passing, a reading going
         # stale), as the routes' checks do; a minute alone moves nothing (64 §2).
-        # Not in an hour's last two minutes: a new hour adds a bucket to the
-        # burn history, which is a rule of its own (it failed at 18:00 UTC).
-        t = time.time()
-        t = min(t, t - t % 3600 + 3480)
-        with mock.patch.object(ex, "_sizing_fleet_view", return_value=self.view()):
-            with mock.patch.object(ex.time, "time", return_value=t):
-                a = ex._preferred_payload(T)
-            with mock.patch.object(ex.time, "time", return_value=t + 60):
-                b = ex._preferred_payload(T)
-        self.assertEqual(json.dumps(fleet_clean(a["fleet"])), json.dumps(fleet_clean(b["fleet"])))
-        self.assertNotEqual(a["fleet"]["proxy"]["forecast"]["horizon_at"],
-                            b["fleet"]["proxy"]["forecast"]["horizon_at"],
-                            "the forecast follows the clock (69 §6.1)")
-        self.assertEqual(ex._preferred_digest(a), ex._preferred_digest(b))
+        in_zone(self)
+        for what, at in (("mid-afternoon", D0 + 10 * HOUR + 600),
+                         ("an hour's first minute", D0 + 10 * HOUR),
+                         ("an hour's last minute", D0 + 11 * HOUR - 61)):
+            with self.subTest(what):
+                a, b = self.a_minute_apart(at)
+                self.assertEqual(json.dumps(fleet_clean(a["fleet"])), json.dumps(fleet_clean(b["fleet"])))
+                self.assertNotEqual(a["fleet"]["proxy"]["forecast"]["horizon_at"],
+                                    b["fleet"]["proxy"]["forecast"]["horizon_at"],
+                                    "the forecast follows the clock (69 §6.1)")
+                self.assertEqual(ex._preferred_digest(a), ex._preferred_digest(b))
+
+    def test_a_minute_across_an_hours_turn_adds_the_hour_to_the_burn_history(self):
+        # The hour is a rule too (69 §4.2): its first render opens the hour's
+        # bucket, so every row's history counts one more hour, and a brain
+        # with a first hour behind it has a forecast to compute. The turn
+        # moves nothing else, whichever hour begins: the day's (the cut and
+        # midnight), the week's or the year's.
+        in_zone(self)
+        for what, turn in (("an hour", D0 + 10 * HOUR), ("the day's cut", D0 + DAY),
+                           ("midnight", D0 + 20 * HOUR), ("the week", D0 + 7 * DAY - 4 * HOUR),
+                           ("the year", 1798761600)):  # 2027-01-01 00:00 UTC
+            with self.subTest(what):
+                a, b = self.a_minute_apart(turn - 30)
+                self.assertEqual(fleet_changes(a, b), {"burn.history.hours", "forecast.basis"})
+                pa, pb = a["fleet"]["proxy"], b["fleet"]["proxy"]
+                self.assertEqual((pa["burn"]["history"]["hours"], pb["burn"]["history"]["hours"]), (1, 2))
+                self.assertEqual((pa["forecast"]["basis"], pb["forecast"]["basis"]),
+                                 ("no history", "not yet computed"))
+                self.assertNotEqual(ex._preferred_digest(a), ex._preferred_digest(b),
+                                    "a change the publisher sends")
 
     def test_a_sample_close_marks_the_document(self):
         # 67 §8: a sample close marks the event stream after _sizing_after
@@ -16170,7 +16254,7 @@ class TestFleetWalkJoint(unittest.TestCase):
 
 def history_days(n=3, usd=10.0, now=None):
     """n whole days at `usd` an hour before today, in the tests' zone (UTC),
-    for the renders on the real clock."""
+    for the renders on the clock the test runs on."""
     now = time.time() if now is None else now
     today = (now - ex.DAY_CUT_H * HOUR) // DAY * DAY + ex.DAY_CUT_H * HOUR
     proxy_days([[usd] * 24] * n, start=int(today - n * DAY))
@@ -16182,6 +16266,9 @@ class TestForecastOnTheDocument(SizingBase):
     events."""
 
     def setUp(self):
+        # A forecast is made for its hour (69 §4.9), so the clock is held
+        # (mock_clock), a Thursday afternoon: a test moves it where it means to.
+        self.clock = mock_clock(self, D0 + 3 * DAY + 10 * HOUR + 600)
         super().setUp()
         reset_sizing_memory()
         in_zone(self)
@@ -16256,12 +16343,10 @@ class TestForecastOnTheDocument(SizingBase):
         self.fleet()
         ex._forecast_run(T)
         a = self.fleet()
-        later = time.time() + 30
-        with mock.patch.object(ex.time, "time", return_value=later):
-            b = self.fleet()
-        if int(later // HOUR) == int((later - 30) // HOUR):
-            self.assertEqual(json.dumps(fleet_clean(a)), json.dumps(fleet_clean(b)),
-                             "the same state half a minute on")
+        self.clock.advance(30)
+        b = self.fleet()
+        self.assertEqual(json.dumps(fleet_clean(a)), json.dumps(fleet_clean(b)),
+                         "the same state half a minute on")
         T.forecast = dict(T.forecast, computed_at=T.forecast["computed_at"] + 60)
         c = self.fleet()
         self.assertNotEqual(json.dumps(fleet_clean(a)), json.dumps(fleet_clean(c)),
@@ -16392,10 +16477,12 @@ class TestForecastWorker(TestForecastOnTheDocument):
         self.assertFalse(moved(None, None))
 
     def test_the_hours_turn_makes_it_stale(self):
+        self.clock.advance(HOUR - self.clock() % HOUR - 2)  # two seconds before the turn
         self.computed()
-        later = (time.time() // HOUR + 1) * HOUR + 1
-        with mock.patch.object(ex.time, "time", return_value=later):
-            self.assertTrue(self.fleet()["proxy"]["forecast"]["stale"])
+        self.clock.advance(1)
+        self.assertFalse(self.fleet()["proxy"]["forecast"]["stale"], "a second on, the same hour")
+        self.clock.advance(1)
+        self.assertTrue(self.fleet()["proxy"]["forecast"]["stale"], "a second more, the next")
 
     def test_the_pool_is_rebuilt_at_the_cut_and_at_an_import(self):
         history_days(now=D0 + 3 * DAY + HOUR)
@@ -16568,6 +16655,7 @@ class TestForecastHooks(_LogCapture, SizingBase):
     to every published fleet row."""
 
     def setUp(self):
+        self.clock = mock_clock(self, D0 + 3 * DAY + 10 * HOUR + 600)  # held: a forecast is its hour's
         super().setUp()
         self.capture_log()
         reset_sizing_memory()
@@ -16643,6 +16731,7 @@ class TestBurnImport(HTTPBase, SizingBase):
     has no bucket for, refused whole on any bad row."""
 
     def setUp(self):
+        self.clock = mock_clock(self, D0 + 3 * DAY + 10 * HOUR + 600)  # held: rows land by the hour
         SizingBase.setUp(self)
         reset_sizing_memory()
         self.cur = int(time.time() // HOUR)
