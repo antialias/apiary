@@ -70,6 +70,9 @@ def config_from_env(env=None):
         "card_hold_s": float(env.get("CARD_HOLD_S", "10")),
         "card_poll_s": float(env.get("CARD_POLL_S", "2")),
         "card_stale_s": float(env.get("CARD_STALE_S", "10")),
+        # share: the card comes first, and the host steps aside for other programs. own: the
+        # card is for jobs (a machine whose card is for jobs), and the host never judges it.
+        "card_rule": card_rule(env.get("CARD_RULE", "share")),
         "rejoin_after_s": float(env.get("REJOIN_AFTER_S", "6")),
         "comfyui_url": env.get("COMFYUI_URL", "http://127.0.0.1:8188"),
         "comfyui_unet": env.get("COMFYUI_UNET", "qwen_image_2.1_int8_convrot.safetensors"),
@@ -79,6 +82,12 @@ def config_from_env(env=None):
         "tick_s": 1.0,          # how often a drawing job is watched
         "keep_s": 3600.0,       # a finished job and its picture are kept this long
     }
+
+
+def card_rule(value):
+    if value not in ("share", "own"):
+        raise SystemExit("CARD_RULE must be share or own, not %r" % value)
+    return value
 
 
 def default_models_dir():
@@ -578,6 +587,13 @@ class ImageHost:
         self.cfg, self.backend = cfg, backend
         self.probes = probes or SystemProbes(urllib.parse.urlsplit(cfg["comfyui_url"]).port or 80)
         self.gpu = backend.kind == "gpu"
+        # The card rule applies (busy, waiting, giving up the card, an unreadable card): only
+        # with a card, and only when the card is shared. The reader still runs on a card the
+        # jobs own: its readings are a sign of life for the stuck rule.
+        self.judge = self.gpu and cfg["card_rule"] == "share"
+        # Held while the model is loaded, drawn with or unloaded: the unload door takes it
+        # without waiting, so it never unloads under a job.
+        self.model_lock = threading.RLock()
         self.lock = threading.Lock()
         self.wake = threading.Condition(self.lock)
         self.jobs = {}      # id: Job, until an hour after it finishes
@@ -686,10 +702,10 @@ class ImageHost:
         problems = []
         if not self.worker.is_alive():
             problems.append("the image host's worker has stopped")
-        if self.gpu and not self.card_reader.is_alive():
+        if self.judge and not self.card_reader.is_alive():
             problems.append("the image host no longer reads the graphics card")
         card = busy = None
-        if self.gpu:
+        if self.judge:
             state, words, reading, held = self._card_now()
             if state in ("quiet", "busy"):
                 card = dict(reading, quiet=state == "quiet", words=words)
@@ -698,6 +714,9 @@ class ImageHost:
             busy = words if state == "busy" and held >= self.cfg["card_hold_s"] else None
             if self._card_unreadable():
                 problems.append(self._card_unreadable())
+        elif self.gpu:  # the jobs own the card: the reading, judged by nothing
+            state, words, reading, _ = self._card_now()
+            card = dict(reading) if state in ("quiet", "busy") else dict(reading or {}, error=words)
         now = time.monotonic()
         with self.lock:
             queue = len(self.line) + (1 if self.running else 0)
@@ -738,7 +757,7 @@ class ImageHost:
                         self.alive_at = now
                         self.signs[kind] = (now, sign)
                     self.wake.notify_all()
-                problem = self._card_unreadable()
+                problem = self._card_unreadable() if self.judge else None
                 if problem:
                     self._fail_line(problem)
             except Exception as e:  # never let the reader die
@@ -990,7 +1009,7 @@ class ImageHost:
                     self.wedged = None
                 return None
             return wedged
-        return self._card_unreadable() if self.gpu else None
+        return self._card_unreadable() if self.judge else None
 
     def _fail_line(self, why):
         with self.lock:
@@ -1003,7 +1022,7 @@ class ImageHost:
         wait = 60.0  # expiry
         if self.loaded:
             wait = min(wait, max(0.0, self.last_used + self.cfg["idle_unload_s"] - time.monotonic()))
-            if self.gpu:
+            if self.judge:
                 wait = min(wait, self.cfg["card_poll_s"])
         return wait
 
@@ -1012,7 +1031,7 @@ class ImageHost:
             return
         if time.monotonic() >= self.last_used + self.cfg["idle_unload_s"]:
             self._unload("idle %.0fs" % self.cfg["idle_unload_s"])
-        elif self.gpu:
+        elif self.judge:
             state, words, _, _ = self._card_now()
             if state == "busy":
                 self._unload("another program is using the card: %s" % words)
@@ -1052,8 +1071,12 @@ class ImageHost:
             self.card_wait = busy
 
     def _serve(self, job):
-        if self.gpu and not self._wait_for_card():
+        if self.judge and not self._wait_for_card():
             return
+        with self.model_lock:
+            self._take_turn(job)
+
+    def _take_turn(self, job):
         with self.lock:
             if job.id not in self.line:  # the line failed while it waited
                 return
@@ -1200,7 +1223,7 @@ class ImageHost:
         logged = {}
         while not stop.wait(self.cfg["tick_s"]):
             now = time.monotonic()
-            card = self._card_now() if self.gpu else None
+            card = self._card_now() if self.judge else None
             busy = card is not None and card[0] == "busy"
             with self.lock:
                 silent = now - self.alive_at
@@ -1209,7 +1232,7 @@ class ImageHost:
                 return
             if job.stop is None and busy and card[3] >= self.cfg["card_hold_s"]:
                 self._stop(job, "card", card[1])
-            problem = self._card_unreadable() if self.gpu else None
+            problem = self._card_unreadable() if self.judge else None
             if problem:  # a reader that stopped reading can't say so itself
                 self._fail_line(problem)
             self._say_what_keeps_it_alive(job, now, logged)
@@ -1258,18 +1281,33 @@ class ImageHost:
             self.wake.notify_all()  # an identical request waiting to see may rejoin a drawn job
 
     def _unload(self, why):
-        if not self.loaded:
-            return
-        log("unloading (%s)" % why)
-        failed = None
+        with self.model_lock:
+            if not self.loaded:
+                return
+            log("unloading (%s)" % why)
+            failed = None
+            try:
+                self.backend.unload()
+            except Exception as e:
+                failed = str(e)
+            if failed:
+                log("unload failed: %s" % failed)
+            with self.lock:
+                self.loaded = False
+
+    def unload_idle(self):
+        """POST /unload: unload the model now if it is loaded and no job draws with it, so
+        another backend on the machine can have the card. Never waits on a job: while one
+        draws (or the model is being loaded or unloaded) it does nothing."""
+        if not self.model_lock.acquire(blocking=False):
+            return {"unloaded": False, "loaded": self.loaded, "why": "a job is drawing"}
         try:
-            self.backend.unload()
-        except Exception as e:
-            failed = str(e)
-        if failed:
-            log("unload failed: %s" % failed)
-        with self.lock:
-            self.loaded = False
+            if not self.loaded:
+                return {"unloaded": False, "loaded": False, "why": "nothing is loaded"}
+            self._unload("asked to, for another job")
+            return {"unloaded": True, "loaded": self.loaded, "why": None}
+        finally:
+            self.model_lock.release()
 
 
 # ---------- HTTP ----------
@@ -1358,6 +1396,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         try:
+            if path == "/unload":
+                self._read_body()  # any body is ignored
+                return self._send(200, self.host.unload_idle())
             m = re.fullmatch(r"/v1/tasks/(generations|edits)", path)
             if not m:
                 raise not_found("no such path: %s" % path)

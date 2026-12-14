@@ -1169,6 +1169,88 @@ class TestCard(HostCase):
         self.assertTrue(self.call("/health")[2]["ok"])
 
 
+class TestCardOwned(HostCase):
+    """CARD_RULE=own: the card is for jobs. The host never judges it; stuck and the idle
+    unload stay as they are."""
+    kind = "gpu"
+
+    def test_another_program_neither_holds_nor_throttles_nor_unloads(self):
+        self.make(card_rule="own")
+        self.probes.other_program()
+        wait_for(lambda: self.probes.calls > 2, what="readings")
+        self.assertEqual(self.gen()[0], 200)  # never THROTTLED: it drew with the card in use
+        h = self.call("/health")[2]
+        self.assertEqual((h["ok"], h["busy"], h["waiting_for_card"]), (True, None, None))
+        self.assertNotIn("quiet", h["card"])  # the reading, judged by nothing
+        time.sleep(0.2)
+        self.assertTrue(self.host.loaded)  # the idle model is kept
+        self.assertEqual(self.backend.unloads, 0)
+
+    def test_another_program_mid_job_does_not_take_the_card(self):
+        self.make(card_rule="own")
+        self.hold()
+        jid = self.submit()["id"]
+        wait_for(self.backend.started.is_set, what="the job to start")
+        self.probes.other_program()
+        self.probes.reading["gpu_percent"] = 60  # alive
+        time.sleep(0.3)
+        self.assertEqual(self.backend.interrupts, 0)
+        self.release()
+        self.until(jid, "SUCCEEDED")
+
+    def test_an_unreadable_card_is_not_a_problem(self):
+        self.make(card_rule="own", card_stale_s=0.1)
+        self.probes.error = ih.CardUnreadable("no process listens on port 8188")
+        time.sleep(0.3)
+        h = self.call("/health")[2]
+        self.assertEqual((h["ok"], h["problem"], h["busy"]), (True, None, None))
+        self.assertIn("no process listens", h["card"]["error"])
+        self.assertEqual(self.gen()[0], 200)
+
+    def test_stuck_is_still_judged(self):
+        self.make(card_rule="own", no_sign_of_life_s=0.3)
+        self.hold()
+        self.probes.other_program()  # under share, a busy card would not be judged
+        t = self.until(self.submit()["id"], "FAILED", timeout=2.0)
+        self.assertEqual(t["failureCode"], "stuck")
+
+    def test_the_idle_unload_stays(self):
+        self.make(card_rule="own", idle_unload_s=0.2)
+        self.assertEqual(self.gen()[0], 200)
+        wait_for(lambda: not self.host.loaded, what="the idle unload")
+        self.assertEqual(self.backend.unloads, 1)
+
+
+class TestUnloadDoor(HostCase):
+    """POST /unload: the machine connector frees the card for another backend's job."""
+
+    def setUp(self):
+        self.make()
+
+    def test_nothing_loaded_is_a_no_op(self):
+        self.assertEqual(self.call("/unload", b"")[:3:2], (200, {"unloaded": False, "loaded": False,
+                                                              "why": "nothing is loaded"}))
+        self.assertEqual(self.backend.unloads, 0)
+
+    def test_an_idle_model_is_unloaded(self):
+        self.assertEqual(self.gen()[0], 200)
+        self.assertTrue(self.host.loaded)
+        self.assertEqual(self.call("/unload", b"{}")[:3:2], (200, {"unloaded": True, "loaded": False, "why": None}))
+        self.assertEqual(self.backend.unloads, 1)
+        self.assertEqual(self.gen(prompt="again")[0], 200)  # loads again for the next job
+        self.assertEqual(self.backend.loads, 2)
+
+    def test_a_drawing_job_keeps_its_model(self):
+        self.hold()
+        jid = self.submit()["id"]
+        wait_for(self.backend.started.is_set, what="the job to start")
+        self.assertEqual(self.call("/unload", b"")[:3:2], (200, {"unloaded": False, "loaded": True,
+                                                              "why": "a job is drawing"}))
+        self.assertEqual(self.backend.unloads, 0)
+        self.release()
+        self.until(jid, "SUCCEEDED")
+
+
 class TestWorker(HostCase):
     def test_the_worker_lives_through_a_failure_outside_any_job(self):
         self.make()
@@ -1418,7 +1500,11 @@ class TestPieces(unittest.TestCase):
                                 "IMAGE_HOST_DATA": r"C:\data", "CARD_OTHER_MB": "2048", "NO_SIGN_OF_LIFE_S": "45"})
         self.assertEqual((c["host"], c["port"], c["idle_unload_s"], c["data"], c["card_other_mb"],
                           c["no_sign_of_life_s"]), ("comfyui", 8190, 30.0, r"C:\data", 2048, 45.0))
+        self.assertEqual(ih.config_from_env({"CARD_RULE": "own"})["card_rule"], "own")
+        with self.assertRaises(SystemExit):
+            ih.config_from_env({"CARD_RULE": "mine"})
         c = ih.config_from_env({})
+        self.assertEqual(c["card_rule"], "share")
         self.assertEqual((c["host"], c["bind"], c["card_other_mb"], c["card_idle_percent"], c["no_sign_of_life_s"],
                           c["card_hold_s"], c["card_poll_s"], c["card_stale_s"], c["rejoin_after_s"]),
                          ("fake", "127.0.0.1", 3896, 5, 30.0, 10.0, 2.0, 10.0, 6.0))  # loopback unless told

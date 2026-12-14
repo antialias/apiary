@@ -68,7 +68,7 @@ been using the card for `CARD_HOLD_S`.
   job draws too.
 - `busy`: words once another program has used the card for `CARD_HOLD_S`
   ("other programs use 6872 MB of the card (over 3896)"), else `null`; one
-  reading is never enough. Jobs wait for it in line (`THROTTLED`); the machine
+  reading is never enough; always `null` under `CARD_RULE=own`. Jobs wait for it in line (`THROTTLED`); the machine
   connector says the machine is busy, and the switch proxy walks on to another
   source. A card that can't be read is never busy.
 - `alive_s`: seconds since ComfyUI last showed a sign of life (see *Stuck*), or
@@ -78,8 +78,8 @@ been using the card for `CARD_HOLD_S`.
 - `waiting_for_card`: why the next job waits for the graphics card, or `null`.
 - `card`: the latest reading (see *The card*), taken every `CARD_POLL_S` by the
   host's own reader, never by this request, with `quiet` and `words` from the
-  card rule; when it can't be read, only `error`; `null` for a backend with no
-  card.
+  card rule (neither under `CARD_RULE=own`); when it can't be read, only
+  `error`; `null` for a backend with no card.
 - `accepts` is what this host draws; the connector declares it as the model's
   capabilities.
 - `digests`: what the model is. `files` is each model file's sha256 (64 lowercase
@@ -176,6 +176,23 @@ ago, is `404 not_found`.
 
 The picture, `image/png`, once the job is `SUCCEEDED`; before that, `404`.
 
+## `POST /unload`
+
+Unloads the model now if it is loaded and no job draws with it, so another
+program on the machine (the machine connector's other backend, for its next job)
+can have the card. Any body is ignored. Always `200`, saying what it did:
+
+```json
+{"unloaded": true, "loaded": false, "why": null}
+```
+
+- Nothing loaded: a no-op, `{"unloaded": false, "loaded": false, "why": "nothing is loaded"}`.
+- A job drawing (or the model being loaded or unloaded): a no-op, never waiting on
+  it, `{"unloaded": false, "loaded": true, "why": "a job is drawing"}`.
+
+Harmless under either card rule; a job in line loads the model again when its turn
+comes.
+
 ## Jobs
 
 - **Identity.** A job is known by its operation, the fields above as sent, and
@@ -229,7 +246,8 @@ The picture, `image/png`, once the job is `SUCCEEDED`; before that, `404`.
   keep a silent ComfyUI alive. While
   ComfyUI holds a prompt it was told to stop, the host asks `/queue` each second
   until it lets go; no job draws meanwhile.
-- **The card comes first** (the `comfyui` backend). The host's reader takes a
+- **The card comes first** (the `comfyui` backend, `CARD_RULE=share`, the
+  default). The host's reader takes a
   reading every `CARD_POLL_S` (2 s). Another program is using the card when
   every program but ComfyUI together holds over `CARD_OTHER_MB` of its memory,
   whether or not the host is drawing.
@@ -251,6 +269,14 @@ The picture, `image/png`, once the job is `SUCCEEDED`; before that, `404`.
     with no reading for `CARD_STALE_S` (10 s), the host is not ok and the line
     fails `host_not_ok` at once ("the PC's graphics card can't be read"), while
     a job draws too. A job already drawing goes on, watched for stuck.
+- **The card is the jobs'** (`CARD_RULE=own`, on a machine whose card is for
+  jobs). The host does not judge the card at all: no `PENDING` or `THROTTLED`
+  for it, no `card_taken`, no unload because another program uses it, no
+  `host_not_ok` because it can't be read, and `/health.busy` is always `null`.
+  The reader still reads it, and the card computing is still a sign of life, so
+  *Stuck* is judged as before (every card counts as quiet), and the idle unload
+  stays. Another program on the card shares it as it can; the machine connector
+  frees the card from its other backend before each job (`POST /unload` here).
 - **Load on demand, unload when idle.** The model loads for the first job and is
   unloaded after `IDLE_UNLOAD_S` (600) without one, freeing the card. A failed
   job unloads it too.

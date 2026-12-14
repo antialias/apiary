@@ -92,6 +92,7 @@ The card reader is Windows' (its per-process GPU memory counters, `netstat` and
 | `IMAGE_HOST_BIND` | `127.0.0.1` | the address it listens on; it has no authentication, so keep it loopback |
 | `IMAGE_HOST_DATA` | `data` next to `image_host.py` | jobs and their pictures |
 | `IDLE_UNLOAD_S` | `600` | unload after this long without a job |
+| `CARD_RULE` | `share` | `share`: the card comes first, and the host steps aside for other programs; `own`: on a machine whose card is for jobs, the host never judges the card (API.md, *The card comes first*) |
 | `CARD_OTHER_MB` | `3896` | memory every other program together may hold before the card counts as in use; set it to `/health`'s `card.others_mb` at rest plus 1024 on a desktop that holds more |
 | `CARD_IDLE_PERCENT` | `5` | utilization over which the card is computing: a sign of life |
 | `NO_SIGN_OF_LIFE_S` | `30` | a drawing job with no sign of life for this long on a quiet card is stuck |

@@ -28,9 +28,9 @@ and the connector backs off: inert.
 | `enrol --name NAME [--proxy URL]` | the device flow with `kind: machine`; writes the credential and a new Ed25519 receipt key; prints `enrolled: NAME (dev_…) in ten_…` |
 | `discover` | the backends it finds and each model's id, manifest and components, every model marked `serving` or `not serving (config --serve … to serve it)`; a model it can't name by digest is listed as `serves nothing: no digest (why)`; then `named but not found: NAME` for each name on the serve list that no backend has |
 | `run [--service]` | serves in the foreground; `--service` logs to `apiary-machine.log` in the state folder, set aside as `apiary-machine.log.1` when it is over 10 MB at start |
-| `status` | `service: running; attached; busy: no; served: 0; token: refreshed …; sign-in lapses … if off`, then the machine, `serve:` (the list, any `named but not found`, or `none (this machine serves nothing until you name models …)`), `offered:` and the rules |
+| `status` | `service: running; attached; busy: no; served: 0; token: refreshed …; sign-in lapses … if off`, then the machine, `serve:` (the list, any `named but not found`, or `none (this machine serves nothing until you name models …)`), `offered:` and the rules (`rules: hours always; card share; gpu-busy-mb 2000; slots 1; paused: no`) |
 | `pause`, `resume` | take no new job (`paused`), or take them again; a job already running when the member pauses finishes, and `status` says `busy: paused (1 job finishing)` |
-| `config` | `--hours 22-08` (or `always`), `--gpu-busy-mb 2000`, `--slots 1` (1 to 4), `--backend KIND=URL\|off\|default`, `--model-file NAME=PATH[,PATH]`, `--serve NAME[,NAME…]\|none`, `--proxy URL` (`https://`, or `http://` on loopback only; kept as its origin); with no flags prints the config |
+| `config` | `--hours 22-08` (or `always`), `--card share\|own` (whose the card is: `share`, the default, or `own`; see *Busy and held*), `--gpu-busy-mb 2000`, `--slots 1` (1 to 4), `--backend KIND=URL\|off\|default`, `--model-file NAME=PATH[,PATH]`, `--serve NAME[,NAME…]\|none`, `--proxy URL` (`https://`, or `http://` on loopback only; kept as its origin); with no flags prints the config |
 | `service install\|remove\|restart` | Windows: a scheduled task at logon (no time limit); macOS: the launchd agent `wtf.apiary.machine`; Linux: the user unit `apiary-machine.service`. Install copies the program to `bin/` in the state folder and runs it from there, so the service does not depend on the download (on Windows the running task is ended first) |
 | `version` | `apiary-machine VERSION GOOS/GOARCH` |
 
@@ -241,6 +241,27 @@ game paused in a menu with little memory); utilization during our own jobs,
 which is ours; a program already on the card when the declaration last
 changed, under WDDM, until it leaves; cards other than NVIDIA's (no
 nvidia-smi: never busy by `card`).
+
+All of the card rule above is `config --card share`, the default: the
+member's other programs come first. On a machine whose card is for jobs,
+`config --card own` turns it the other way, and other programs get what is
+left:
+
+- the card is never judged: nvidia-smi is not read for busy, the image host's
+  `/health.busy` is not taken, and nothing is held with reason `card` (paused,
+  hours and backend hold as before). Set the image host's own rule to match
+  (`CARD_RULE=own`, its API.md), or it still steps aside for other programs.
+- before a job goes to one backend, every other declared backend is asked to
+  drop its idle loaded models, so the job has the whole card: the image host
+  by `POST /unload` (a no-op while it draws); llama-server in router mode by
+  `POST /models/unload` for each model `GET /models` says is `loaded` or
+  `sleeping`, then `GET /models` until it no longer says so (a one-model
+  llama-server can't unload, and is left); Ollama by a request with
+  `keep_alive: 0` for each model `GET /api/ps` lists, then the same wait; LM
+  Studio's API has no unload, and is left. Each waits at most 30 s. An unload
+  that fails is logged (`card: … did not let its models go …`) and the job
+  goes on. This is done only with `slots 1`, where no other job of this
+  machine can be on the card; with more slots, jobs share it.
 
 ## The sign-in
 

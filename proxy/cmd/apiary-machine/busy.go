@@ -11,7 +11,10 @@ package main
 //	         idle, or CUDA programs other than the backends, by nvidia-smi
 //	backend  no declared backend answers
 //
-// In that order: the first that holds is the reason.
+// In that order: the first that holds is the reason. card is judged only
+// under config --card share, the default; under --card own (a machine whose
+// card is for jobs) nothing is held for the card, and before each job the
+// other backends drop their idle models instead (freeCard).
 //
 // What nvidia-smi can and can't see. Its compute-apps list names CUDA
 // programs only: a game draws through Direct3D or Vulkan and is not in it,
@@ -311,7 +314,8 @@ func (c *cardWatch) observe(now time.Time, s cardSample, inFlight, thresholdMB i
 // backend when the image host is up but can't draw; card when the image
 // host says busy (its own card rule), or, for the text backends, when
 // cardBusy (cardWatch, and CUDA programs other than the backends above the
-// threshold). The machine says busy when no declared model can take a job:
+// threshold); never card under --card own. The machine says busy when no
+// declared model can take a job:
 // with card if any was held by the card, else backend (and backend when
 // nothing is declared).
 func busyOf(cfg Config, now time.Time, backends []*Backend, cardBusy bool) (bool, string, map[string]string) {
@@ -324,6 +328,7 @@ func busyOf(cfg Config, now time.Time, backends []*Backend, cardBusy bool) (bool
 	}
 	held := map[string]string{}
 	free := false
+	own := cfg.cardRule() == cardOwn
 	for _, b := range backends {
 		if !b.Up {
 			continue // not declared
@@ -331,11 +336,11 @@ func busyOf(cfg Config, now time.Time, backends []*Backend, cardBusy bool) (bool
 		why := machine
 		switch {
 		case why != "":
-		case b.Kind == kindImage && b.Busy != "":
+		case b.Kind == kindImage && b.Busy != "" && !own:
 			why = "card"
 		case b.Kind == kindImage && !b.OK:
 			why = "backend"
-		case b.Kind != kindImage && cardBusy:
+		case b.Kind != kindImage && cardBusy && !own:
 			why = "card"
 		}
 		for _, m := range b.Models {
@@ -361,4 +366,168 @@ func busyOf(cfg Config, now time.Time, backends []*Backend, cardBusy bool) (bool
 		}
 	}
 	return true, "backend", held
+}
+
+// ---- a card the jobs own ----
+
+// unloadWait bounds how long a job waits for one backend to let its models
+// go; unloadPoll is how often it looks.
+var (
+	unloadWait = 30 * time.Second
+	unloadPoll = 250 * time.Millisecond
+)
+
+// freeCard is config --card own's step before a job goes to backend t: every
+// other declared backend is asked to drop its idle loaded models, so the job
+// has the whole card. It runs only with one slot, where no other job of this
+// machine can be on the card (with more, jobs share the card by design). A
+// backend that can't is logged, and the job goes on.
+func (r *Runner) freeCard(ctx context.Context, t target) {
+	type other struct{ kind, url string }
+	var others []other
+	r.mu.Lock()
+	cfg := r.cfg
+	if cfg.cardRule() == cardOwn && cfg.slots() == 1 {
+		for _, b := range r.backends {
+			if !b.Up || b.URL == t.base {
+				continue
+			}
+			for _, m := range b.Models {
+				if m.declared() {
+					others = append(others, other{b.Kind, b.URL})
+					break
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+	if len(others) == 0 {
+		return
+	}
+	d := newDiscoverer(r.dir, cfg, nil)
+	d.client.Timeout = unloadWait // an unload answers when it is done
+	for _, o := range others {
+		dropped, err := dropIdle(ctx, d, o.kind, o.url)
+		switch {
+		case err != nil:
+			r.logf("card: %s did not let its models go for a job on %s: %v; the job goes on", o.kind, t.kind, err)
+		case len(dropped) > 0:
+			r.logf("card: %s unloaded %s for a job on %s", o.kind, strings.Join(dropped, ", "), t.kind)
+		}
+	}
+}
+
+// dropIdle asks one backend to unload its idle loaded models and waits until
+// they are gone: what it unloaded, by name.
+func dropIdle(ctx context.Context, d *Discoverer, kind, base string) ([]string, error) {
+	switch kind {
+	case kindImage:
+		// The image host's POST /unload unloads its model unless a job draws,
+		// and answers once it has (API.md).
+		var res struct {
+			Unloaded bool `json:"unloaded"`
+		}
+		if _, err := d.postJSON(ctx, base+"/unload", struct{}{}, &res); err != nil {
+			return nil, err
+		}
+		if res.Unloaded {
+			return []string{"its model"}, nil
+		}
+		return nil, nil
+	case kindLlama:
+		// Router mode (llama.cpp tools/server, README "POST /models/unload"):
+		// GET /models gives each model's status.value; POST /models/unload
+		// {"model"} stops a loaded one and answers before it has exited, so
+		// /models is read until it says so. A one-model llama-server's /models
+		// carries no status, and its model can't be unloaded: nothing to do.
+		loaded := func() ([]string, error) {
+			var list struct {
+				Data []struct {
+					ID     string `json:"id"`
+					Status *struct {
+						Value string `json:"value"`
+					} `json:"status"`
+				} `json:"data"`
+			}
+			if _, err := d.getJSON(ctx, base+"/models", &list); err != nil {
+				return nil, err
+			}
+			var out []string
+			for _, e := range list.Data {
+				if e.Status != nil && (e.Status.Value == "loaded" || e.Status.Value == "sleeping") {
+					out = append(out, e.ID)
+				}
+			}
+			return out, nil
+		}
+		return dropAndWait(ctx, loaded, func(name string) error {
+			_, err := d.postJSON(ctx, base+"/models/unload", map[string]string{"model": name}, nil)
+			return err
+		})
+	case kindOllama:
+		// GET /api/ps lists the loaded models; a request with keep_alive 0
+		// unloads one.
+		loaded := func() ([]string, error) {
+			var ps struct {
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			}
+			if _, err := d.getJSON(ctx, base+"/api/ps", &ps); err != nil {
+				return nil, err
+			}
+			var out []string
+			for _, m := range ps.Models {
+				out = append(out, m.Name)
+			}
+			return out, nil
+		}
+		return dropAndWait(ctx, loaded, func(name string) error {
+			_, err := d.postJSON(ctx, base+"/api/generate", map[string]any{"model": name, "keep_alive": 0}, nil)
+			return err
+		})
+	}
+	// LM Studio: its REST API (/api/v0) loads on demand but has no unload;
+	// its models stay as LM Studio keeps them.
+	return nil, nil
+}
+
+// dropAndWait unloads each loaded model and waits, up to unloadWait, until
+// none of them is loaded.
+func dropAndWait(ctx context.Context, loaded func() ([]string, error), unload func(string) error) ([]string, error) {
+	names, err := loaded()
+	if err != nil || len(names) == 0 {
+		return nil, err
+	}
+	for _, n := range names {
+		if err := unload(n); err != nil {
+			return nil, fmt.Errorf("unloading %s: %w", n, err)
+		}
+	}
+	deadline := time.Now().Add(unloadWait)
+	for {
+		left, err := loaded()
+		if err != nil {
+			return nil, err
+		}
+		still := 0
+		for _, n := range left {
+			for _, m := range names {
+				if n == m {
+					still++
+				}
+			}
+		}
+		if still == 0 {
+			return names, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("%d of %d still loaded after %s", still, len(names), unloadWait)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(unloadPoll):
+		}
+	}
 }

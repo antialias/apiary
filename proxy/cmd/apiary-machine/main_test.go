@@ -112,6 +112,9 @@ func TestBusy(t *testing.T) {
 		{"text held by the card, images serve", Config{}, []*Backend{chat, image("", true)}, true, false, "", "machine/m-0123456789ab: card"},
 		{"text held, the image host busy too", Config{}, []*Backend{chat, image("game.exe", true)}, true, true, "card", "machine/m-0123456789ab: card, machine/q-0123456789ab: card"},
 		{"the image host busy, text serves", Config{}, []*Backend{chat, image("game.exe", true)}, false, false, "", "machine/q-0123456789ab: card"},
+		{"a card the jobs own is never someone's", Config{Card: cardOwn}, []*Backend{chat, image("game.exe", true)}, true, false, "", ""},
+		{"a card the jobs own: the image host still can't draw", Config{Card: cardOwn}, []*Backend{image("", false)}, false, true, "backend", "machine/q-0123456789ab: backend"},
+		{"a card the jobs own: paused still holds", Config{Card: cardOwn, Paused: true}, []*Backend{chat}, true, true, "paused", "machine/m-0123456789ab: paused"},
 	}
 	for _, c := range cases {
 		busy, reason, held := busyOf(c.cfg, noon, c.backends, c.card)
@@ -246,8 +249,17 @@ func TestCommands(t *testing.T) {
 		t.Errorf("status: %d %q", code, out)
 	}
 	if code, out, errw := run(t, "config", "--hours", "22-08", "--gpu-busy-mb", "2000", "--slots", "1"); code != 0 ||
-		!strings.Contains(out, "hours: 22-08\ngpu-busy-mb: 2000\nslots: 1\n") {
+		!strings.Contains(out, "hours: 22-08\ncard: share\ngpu-busy-mb: 2000\nslots: 1\n") {
 		t.Errorf("config: %d %q %q", code, out, errw)
+	}
+	if code, out, _ := run(t, "config", "--card", "own"); code != 0 || !strings.Contains(out, "card: own\n") {
+		t.Errorf("card own: %d %q", code, out)
+	}
+	if code, out, _ := run(t, "config", "--card", "share"); code != 0 || !strings.Contains(out, "card: share\n") {
+		t.Errorf("card share: %d %q", code, out)
+	}
+	if code, _, _ := run(t, "config", "--card", "mine"); code != 2 {
+		t.Errorf("card mine taken: %d", code)
 	}
 	if code, _, _ := run(t, "config", "--slots", "9"); code != 2 {
 		t.Errorf("slots 9 taken: %d", code)

@@ -51,6 +51,8 @@ var defaultBackends = map[string]string{
 const (
 	defaultGPUBusyMB = 2000
 	defaultSlots     = 1
+	cardShare        = "share"
+	cardOwn          = "own"
 	maxSlots         = 4 // the proxy caps declared slots at 4 whatever is said
 )
 
@@ -61,6 +63,10 @@ type Config struct {
 	GPUBusyMB int    `json:"gpu_busy_mb,omitempty"` // other programs' compute memory over which the card is busy
 	Slots     int    `json:"slots,omitempty"`
 	Paused    bool   `json:"paused,omitempty"`
+	// Card is whose the card is: "own" on a machine whose card is for jobs
+	// (never judged; the other backends' idle models are dropped before each
+	// job); anything else is "share", the member's other programs first.
+	Card string `json:"card,omitempty"`
 	// Backends overrides where a kind listens ("off" turns it off).
 	Backends map[string]string `json:"backends,omitempty"`
 	// ModelFiles names a model's files where the backend can't say them
@@ -148,6 +154,14 @@ func (c Config) slots() int {
 		return maxSlots
 	}
 	return c.Slots
+}
+
+// cardRule is "own" or "share" (the default).
+func (c Config) cardRule() string {
+	if c.Card == cardOwn {
+		return cardOwn
+	}
+	return cardShare
 }
 
 func (c Config) gpuBusyMB() int {

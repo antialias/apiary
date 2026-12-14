@@ -268,6 +268,8 @@ type fakeImage struct {
 	polls   int
 	// createStatus, when set, is the answer to a create.
 	createStatus int
+	// unloadStatus, when set, is the answer to POST /unload (an older host's 404).
+	unloadStatus int
 }
 
 func fakeImageHost(t *testing.T) (*httptest.Server, *fakeImage) {
@@ -308,6 +310,12 @@ func fakeImageHost(t *testing.T) (*httptest.Server, *fakeImage) {
 		case r.Method == "GET" && r.URL.Path == "/v1/tasks/6f1c0d2e-task/output":
 			w.Header().Set("Content-Type", "image/png")
 			w.Write(imagePNG)
+		case r.Method == "POST" && r.URL.Path == "/unload":
+			if f.unloadStatus != 0 {
+				http.Error(w, "no", f.unloadStatus)
+				return
+			}
+			writeJSONReply(w, 200, map[string]any{"unloaded": true, "loaded": false, "why": nil})
 		case r.URL.Path == "/admin":
 			writeJSONReply(w, 200, map[string]any{"secret": "admin"})
 		default:

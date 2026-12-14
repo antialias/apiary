@@ -168,6 +168,7 @@ func newRunner(dir string, cfg Config, creds *Creds, key ed25519.PrivateKey, log
 	r.fwd.energy = func() (float64, bool) { return r.smi.energyMJ(context.Background()) }
 	r.fwd.onJob = r.poke
 	r.fwd.admit = r.admit
+	r.fwd.freeCard = r.freeCard
 	r.fwd.slots = func() int {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -816,7 +817,7 @@ func (r *Runner) checkBusy(ctx context.Context) {
 		r.cardSig, r.card = sig, cardWatch{}
 	}
 	cardBusy := false
-	if text {
+	if text && cfg.cardRule() != cardOwn { // a card the jobs own is never judged
 		use := r.smi.computeApps(ctx, skip)
 		sample := r.smi.totals(ctx)
 		sample.ownMB = use.ownMB

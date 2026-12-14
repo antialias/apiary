@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -521,5 +523,179 @@ func TestStateCarriesHeldModels(t *testing.T) {
 	st = p.lastState()
 	if st.Held[img] != "card" || st.Held[text] != "card" || st.Reason == nil || *st.Reason != "card" {
 		t.Fatalf("held %v, reason %v", st.Held, st.Reason)
+	}
+}
+
+// fakeRouterLoaded is llama-server in router mode, b12110's shapes, with one
+// model loaded: POST /models/unload stops it, and /models says unloaded only
+// at its next read but one, as the router's stop is not at once.
+func fakeRouterLoaded(t *testing.T, id, path string) (*httptest.Server, *recorder) {
+	rec := &recorder{}
+	var mu sync.Mutex
+	status, reads := "loaded", 0
+	s := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := rec.note(r)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method + " " + r.URL.Path {
+		case "GET /models":
+			if status == "stopping" {
+				if reads++; reads > 1 {
+					status = "unloaded"
+				}
+			}
+			value := status
+			if value == "stopping" {
+				value = "loaded"
+			}
+			writeJSONReply(w, 200, map[string]any{"object": "list", "data": []map[string]any{{"id": id,
+				"status": map[string]any{"value": value, "args": []string{"llama-server", "--alias", id, "--model", path}}}}})
+		case "GET /props":
+			writeJSONReply(w, 200, map[string]any{"role": "router", "model_path": "none"})
+		case "POST /models/unload":
+			var q struct{ Model string }
+			json.Unmarshal(body, &q)
+			if q.Model != id || status != "loaded" {
+				writeJSONReply(w, 400, map[string]any{"error": map[string]any{"code": 400, "message": "model is not running", "type": "invalid_request_error"}})
+				return
+			}
+			status, reads = "stopping", 0
+			writeJSONReply(w, 200, map[string]any{"success": true})
+		case "POST /models/load":
+			status = "loaded"
+			writeJSONReply(w, 200, map[string]any{"success": true})
+		case "POST /v1/messages":
+			status = "loaded" // the router loads the model for the chat
+			io.WriteString(w, chatReply)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return s, rec
+}
+
+// --card own: before a job goes to one backend, the other drops its idle
+// model; under share, nothing is unloaded.
+func TestCardOwnFreesTheCardBeforeEachJob(t *testing.T) {
+	for _, rule := range []string{cardOwn, cardShare} {
+		t.Run(rule, func(t *testing.T) {
+			p := newFakeProxy(t)
+			p.mode = 101
+			router, rrec := fakeRouterLoaded(t, "m", modelFile(t, "m-Q8_0.gguf", "weights"))
+			image, ih := fakeImageHost(t)
+			cfg := serving(onlyBackends(map[string]string{kindLlama: router.URL, kindImage: image.URL}), "m", "qwen-image-2.1")
+			cfg.Card = rule
+			_, logs, _ := startRunner(t, p, cfg, func(r *Runner) { r.stateEvery = time.Hour })
+			defer func(w, p time.Duration) { unloadWait, unloadPoll = w, p }(unloadWait, unloadPoll)
+			unloadWait, unloadPoll = 2*time.Second, 10*time.Millisecond
+			waitFor(t, "two models declared", 2*time.Second, func() bool {
+				return p.stateCount() > 0 && len(p.lastState().Declaration.Models) == 2
+			})
+			var text, img string
+			for _, m := range p.lastState().Declaration.Models {
+				if m.Kind == "chat" {
+					text = m.ID
+				} else {
+					img = m.ID
+				}
+			}
+			c := <-p.conns
+			br := bufio.NewReader(c)
+			send := func(path, model, body string) *http.Response {
+				req, _ := http.NewRequest("POST", "http://machine"+path, strings.NewReader(body))
+				req.Header.Set("X-Apiary-Model", model)
+				req.Header.Set("Content-Type", "application/json")
+				resp, b, err := roundTrip(c, br, req)
+				if err != nil || resp.StatusCode != 200 {
+					t.Fatalf("%s: %v %v %s", path, err, resp, b)
+				}
+				return resp
+			}
+			send("/v1/messages", text, `{"messages":[]}`)
+			send("/v1/tasks/generations", img, `{"prompt":"a bee"}`)
+			if rule == cardShare {
+				if ih.get("POST /unload") != 0 || rrec.get("POST /models/unload") != 0 {
+					t.Fatalf("share unloaded: image %d, router %d", ih.get("POST /unload"), rrec.get("POST /models/unload"))
+				}
+				return
+			}
+			// The chat asked the image host to unload; the image create, the
+			// router, which unloaded the model the chat had loaded, and was
+			// waited on until it said so.
+			if ih.get("POST /unload") != 1 {
+				t.Errorf("the image host was asked %d times", ih.get("POST /unload"))
+			}
+			if got := string(rrec.body("POST /models/unload")); got != `{"model":"m"}` {
+				t.Errorf("router unload body %q", got)
+			}
+			if !logs.has("card: llama-server unloaded m for a job on image-host") || !logs.has("card: image-host unloaded its model for a job on llama-server") {
+				t.Errorf("log: %v", logs.lines)
+			}
+			if rrec.get("GET /models") < 3 {
+				t.Errorf("the router's stop was not waited on: %d reads", rrec.get("GET /models"))
+			}
+		})
+	}
+}
+
+// An unload that fails is logged, and the job goes on.
+func TestCardOwnUnloadFailureLetsTheJobGoOn(t *testing.T) {
+	p := newFakeProxy(t)
+	p.mode = 101
+	llama, lrec := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
+	image, ih := fakeImageHost(t)
+	ih.unloadStatus = 404 // a host without the door
+	cfg := serving(onlyBackends(map[string]string{kindLlama: llama.URL, kindImage: image.URL}), "m-Q8_0.gguf", "qwen-image-2.1")
+	cfg.Card = cardOwn
+	_, logs, _ := startRunner(t, p, cfg, nil)
+	waitFor(t, "two models declared", 2*time.Second, func() bool {
+		return p.stateCount() > 0 && len(p.lastState().Declaration.Models) == 2
+	})
+	var text string
+	for _, m := range p.lastState().Declaration.Models {
+		if m.Kind == "chat" {
+			text = m.ID
+		}
+	}
+	c := <-p.conns
+	req, _ := http.NewRequest("POST", "http://machine/v1/messages", strings.NewReader(`{"messages":[]}`))
+	req.Header.Set("X-Apiary-Model", text)
+	resp, body, err := roundTrip(c, bufio.NewReader(c), req)
+	if err != nil || resp.StatusCode != 200 || lrec.get("POST /v1/messages") != 1 {
+		t.Fatalf("%v %v %s", err, resp, body)
+	}
+	if !logs.has("card: image-host did not let its models go for a job on llama-server") {
+		t.Errorf("log: %v", logs.lines)
+	}
+}
+
+// A card the jobs own is never judged: another program's memory holds
+// nothing, and the image host's busy is not taken.
+func TestCardOwnHoldsNothingForTheCard(t *testing.T) {
+	p := newFakeProxy(t)
+	p.mode = 404
+	llama, _ := fakeLlama(t, modelFile(t, "m-Q8_0.gguf", "weights"))
+	image, ih := fakeImageHost(t)
+	busy := "card in use by game.exe"
+	ih.busy = &busy
+	asked := atomic.Int32{}
+	fake := smi{run: func(_ context.Context, args ...string) (string, error) {
+		if !strings.HasPrefix(args[0], "--query-gpu=name") {
+			asked.Add(1)
+		}
+		return "100, game.exe, 9000\n", nil
+	}}
+	cfg := serving(onlyBackends(map[string]string{kindLlama: llama.URL, kindImage: image.URL}), "m-Q8_0.gguf", "qwen-image-2.1")
+	cfg.Card = cardOwn
+	startRunner(t, p, cfg, func(r *Runner) { r.smi = fake })
+	waitFor(t, "two models declared", 2*time.Second, func() bool {
+		return p.stateCount() > 0 && len(p.lastState().Declaration.Models) == 2
+	})
+	time.Sleep(200 * time.Millisecond)
+	if st := p.lastState(); st.Busy || len(st.Held) != 0 {
+		t.Fatalf("busy %v, held %v", st.Busy, st.Held)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("the card was read %d times for busy", n)
 	}
 }

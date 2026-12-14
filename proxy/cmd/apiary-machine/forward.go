@@ -129,6 +129,9 @@ type Forwarder struct {
 	// hours, card, backend. Jobs already running are not stopped.
 	admit func(model string) string
 	slots func() int
+	// freeCard readies the card for a job about to go to t (config --card
+	// own: the other backends drop their idle models).
+	freeCard func(ctx context.Context, t target)
 
 	mu      sync.RWMutex
 	targets map[string]target // by the model id's 12 hex
@@ -171,15 +174,16 @@ func newForwarder(key ed25519.PrivateKey) *Forwarder {
 			// never followed to another address.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		key:     key,
-		energy:  func() (float64, bool) { return 0, false },
-		now:     time.Now,
-		admit:   func(string) string { return "" },
-		slots:   func() int { return defaultSlots },
-		targets: map[string]target{},
-		jobs:    map[string]*imageJob{},
-		known:   map[string]time.Time{},
-		onJob:   func() {},
+		key:      key,
+		energy:   func() (float64, bool) { return 0, false },
+		now:      time.Now,
+		admit:    func(string) string { return "" },
+		slots:    func() int { return defaultSlots },
+		freeCard: func(context.Context, target) {},
+		targets:  map[string]target{},
+		jobs:     map[string]*imageJob{},
+		known:    map[string]time.Time{},
+		onJob:    func() {},
 	}
 }
 
@@ -503,6 +507,7 @@ func (f *Forwarder) chat(w http.ResponseWriter, r *http.Request, t target) {
 		refuse(w, http.StatusBadRequest, "body", "a chat body is a JSON object")
 		return
 	}
+	f.freeCard(r.Context(), t)
 	mark0 := f.energyMark()
 	start := f.now()
 	resp, err := f.send(r.Context(), t, r, bytes.NewReader(sent), int64(len(sent)))
@@ -578,6 +583,7 @@ func (f *Forwarder) imageCreate(w http.ResponseWriter, r *http.Request, t target
 		f.onJob()
 	}()
 	jobID, drawer := jobOf(r)
+	f.freeCard(r.Context(), t)
 	// Streamed to the image host as it comes, hashed on the way: an edit's
 	// pictures are never held whole here.
 	body := &limitedHash{r: r.Body, h: sha256.New(), left: imageBodyMax}

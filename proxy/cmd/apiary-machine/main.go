@@ -63,7 +63,7 @@ const usage = `apiary-machine: serve this computer's models to Apiary
   run                               serve, in the foreground
   status                            what the running connector says
   pause | resume                    say busy (paused) | stop saying it
-  config [--hours 22-08|always] [--gpu-busy-mb N] [--slots N] [--proxy URL]
+  config [--hours 22-08|always] [--card share|own] [--gpu-busy-mb N] [--slots N] [--proxy URL]
          [--backend KIND=URL|off|default] [--model-file NAME=PATH[,PATH]]
          [--serve NAME[,NAME…]|none]
   service install | remove | restart
@@ -382,7 +382,7 @@ func statusLines(cfg Config, cred Credential, st Status, running bool, now time.
 	if hours == "" {
 		hours = "always"
 	}
-	lines = append(lines, fmt.Sprintf("rules: hours %s; gpu-busy-mb %d; slots %d; paused: %s", hours, cfg.gpuBusyMB(), cfg.slots(), yesNo(cfg.Paused)))
+	lines = append(lines, fmt.Sprintf("rules: hours %s; card %s; gpu-busy-mb %d; slots %d; paused: %s", hours, cfg.cardRule(), cfg.gpuBusyMB(), cfg.slots(), yesNo(cfg.Paused)))
 	if cred.Dead != "" {
 		lines = append(lines, deadError{cred.Dead}.Error())
 	}
@@ -447,6 +447,7 @@ func cmdConfig(args []string, out io.Writer) error {
 	fs := newFlags("config")
 	hours := fs.String("hours", "", "")
 	gpu := fs.String("gpu-busy-mb", "", "")
+	card := fs.String("card", "", "")
 	slots := fs.String("slots", "", "")
 	proxy := fs.String("proxy", "", "")
 	serve := fs.String("serve", "", "")
@@ -473,6 +474,17 @@ func cmdConfig(args []string, out io.Writer) error {
 				return usageError{err.Error()}
 			}
 			cfg.Hours = *hours
+		}
+		changed = true
+	}
+	if *card != "" {
+		switch *card {
+		case cardShare:
+			cfg.Card = ""
+		case cardOwn:
+			cfg.Card = cardOwn
+		default:
+			return usageError{"--card wants share (other programs on the card come first) or own (the card is for jobs)"}
 		}
 		changed = true
 	}
@@ -596,7 +608,7 @@ func printConfig(out io.Writer, cfg Config) {
 	if hours == "" {
 		hours = "always"
 	}
-	fmt.Fprintf(out, "proxy: %s\nhours: %s\ngpu-busy-mb: %d\nslots: %d\npaused: %s\n", cfg.proxy(), hours, cfg.gpuBusyMB(), cfg.slots(), yesNo(cfg.Paused))
+	fmt.Fprintf(out, "proxy: %s\nhours: %s\ncard: %s\ngpu-busy-mb: %d\nslots: %d\npaused: %s\n", cfg.proxy(), hours, cfg.cardRule(), cfg.gpuBusyMB(), cfg.slots(), yesNo(cfg.Paused))
 	on := map[string]bool{}
 	for _, b := range cfg.backends() {
 		on[b.Kind] = true
