@@ -68,8 +68,9 @@ type entryInfo struct {
 	// expired is set on an anonymous connection whose CONNECT carried one of
 	// our device tokens that had ONLY expired (hpEntry.expiredAsAnon): the
 	// device's signed name, for logs and the routed-path refusal. It grants
-	// nothing anon does not; device and user stay empty, so the connection is
-	// never registered against the device.
+	// one thing anon does not: a plain tunnel to the host where Claude Code
+	// renews the machine's own sign-in. Device and user stay empty, so the
+	// connection is never registered against the device.
 	expired string
 	// unattributed marks a decrypted connection the entry cannot account for:
 	// the internal server accepted it but no identity was recorded against it.
