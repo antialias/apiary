@@ -25,11 +25,12 @@ const (
 )
 
 type agyModelRow struct {
-	ID          string `json:"id"`
-	Object      string `json:"object"`
-	Created     int64  `json:"created"`
-	OwnedBy     string `json:"owned_by"`
-	DisplayName string `json:"display_name,omitempty"`
+	ID            string `json:"id"`
+	Object        string `json:"object"`
+	Created       int64  `json:"created"`
+	OwnedBy       string `json:"owned_by"`
+	DisplayName   string `json:"display_name,omitempty"`
+	ContextLength int    `json:"context_length"`
 }
 
 func agyClassPriority(name string) int {
@@ -66,7 +67,9 @@ func (tn *tenant) classHasWireProvider(className string) bool {
 
 // agyModelsHandlerFor serves `GET /agy/v1/models` for tenant tn: every chat
 // workload class routable on the OpenAI wire, ordered with `capable` first so
-// `agy` without `--model` selects `capable` by default.
+// `agy` without `--model` selects `capable` by default. Each row carries the
+// class's effective context window as `context_length` (the same source as
+// `context_window` on `/v1/models`).
 func agyModelsHandlerFor(w http.ResponseWriter, r *http.Request, tn *tenant) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -95,11 +98,12 @@ func agyModelsHandlerFor(w http.ResponseWriter, r *http.Request, tn *tenant) {
 			continue
 		}
 		data = append(data, agyModelRow{
-			ID:          e.Class,
-			Object:      "model",
-			Created:     0,
-			OwnedBy:     "apiary",
-			DisplayName: e.Display,
+			ID:            e.Class,
+			Object:        "model",
+			Created:       0,
+			OwnedBy:       "apiary",
+			DisplayName:   e.Display,
+			ContextLength: e.ContextWindow,
 		})
 	}
 	sort.Slice(data, func(i, j int) bool {
