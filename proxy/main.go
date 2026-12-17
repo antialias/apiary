@@ -2556,6 +2556,11 @@ func denyEarly(rec *recorder, r *http.Request, start time.Time, inFP, tag string
 		r.Method, r.URL.Path, rec.status, inFP, tag, time.Since(start).Round(time.Millisecond))
 }
 
+// An edition may coordinate concurrent messages before class selection.
+// Selection still runs from scratch after any wait, with no bind or probe
+// lease held. Release covers all exits, including a streaming response.
+var admitClassChat func(context.Context, *tenant, string) func()
+
 func requestHandler(proxy http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -2753,6 +2758,14 @@ func requestHandler(proxy http.Handler) http.Handler {
 					decision.record.HopKind = "bound"
 					decision.record.Reason = "bind:pointer"
 					requestID = []string{decision.record.DecisionID}
+				}
+				if admitClassChat != nil && r.Method == http.MethodPost && r.URL.Path == "/v1/messages" {
+					if release := admitClassChat(r.Context(), tn, ce.Class); release != nil {
+						defer release()
+					}
+					if r.Context().Err() != nil {
+						return
+					}
 				}
 				out := tn.routeClass(ce, sess, classReq{origBody: body, inPath: r.URL.Path, wireOpenAI: wireOpenAI, ctx: r.Context()}, r.Header, requestID...)
 				if out.info.classCtx != nil {
