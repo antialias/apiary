@@ -2324,6 +2324,11 @@ func buildHandlers() (gated, core http.Handler) {
 	}
 
 	mux := http.NewServeMux()
+	for _, h := range entryHooks {
+		if h.register != nil {
+			h.register(mux)
+		}
+	}
 	// Live event stream (#59). A literal pattern outranks the "/_switch/" subtree below
 	// (Go 1.22 precedence: it matches a strict subset), so switchHandler keeps its
 	// unconditional application/json without it ever reaching this stream. Gated for

@@ -26,6 +26,7 @@ import (
 type entryHook struct {
 	fromEnv  func()
 	build    func()
+	register func(*http.ServeMux) // optional handlers behind the client gate
 	start    func(core http.Handler)
 	metrics  func() string
 	shutdown func(srv *http.Server)
