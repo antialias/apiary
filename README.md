@@ -97,7 +97,7 @@ then moves one hop to the next member.
 | `claude-frontier` | hard reasoning and open design | Fable, then Kimi |
 
 The Kimi members do nothing until you set a Kimi key (below). Until then each class runs on
-its Anthropic lanes alone. Named Anthropic ids such as `claude-opus-5-5` also work. They route
+its Anthropic lanes alone. Named Anthropic ids such as `claude-opus-5-6` also work. They route
 by lane on the same accounts.
 
 The document is the tenant's `classes.json`, `<tenant>/classes.json` on the volume, plain.

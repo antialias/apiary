@@ -3033,6 +3033,7 @@ class TestPreferredPrices(PayBase):
                           ("claude-opus-4-5-20251101", "claude-opus-4-5")):
             self.assertEqual(models[alias], models[of], alias)
         self.assertEqual(models["claude-opus-5-5"]["fast"]["output"], 40.0)
+        self.assertEqual(models["claude-opus-5-6"], models["claude-opus-5-5"])
         self.assertEqual(set(models["gpt-6-astra"]), {"standard", "fast", "ultrafast"})
         self.assertEqual(set(models["gpt-6-astra"]["standard"]),
                          {"input", "cache_write_30m", "cache_write_12h", "cache_read", "output"})

@@ -1832,7 +1832,7 @@ def _load_money(t):
 # API list prices, USD per 1M tokens, by the exact model id the proxy reports
 # and the speed asked for (quota-model 65 §2): the yardstick a `served` event
 # is priced by (_served_price). Fetched 2026-11-03, Fable 5.2 and Mythos 5.2 on
-# 2026-11-16; each price is sourced and labelled in quota-model 10 (Anthropic)
+# 2026-11-16, Opus 5.6 on 2026-12-21; each price is sourced and labelled in quota-model 10 (Anthropic)
 # and 11 (OpenAI), "List prices".
 # A token kind a row has no price for is unpriced when its count is above 0:
 # cache writes are priced by lifetime only (Anthropic 5-minute/1-hour, OpenAI
@@ -1846,14 +1846,15 @@ _ANTH_PRICES = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "outp
 _OPENAI_PRICES = ("input", "cache_write_30m", "cache_write_12h", "cache_read", "output")
 _OPUS_45 = {"standard": dict(zip(_ANTH_PRICES, (5.0, 6.25, 10.0, 0.5, 25.0)))}
 _OPUS_48 = dict(_OPUS_45, fast=dict(zip(_ANTH_PRICES, (10.0, 12.5, 20.0, 1.0, 50.0))))
+_OPUS_55 = {"standard": dict(zip(_ANTH_PRICES, (4.0, 5.0, 8.0, 0.2, 20.0))),
+            "fast": dict(zip(_ANTH_PRICES, (8.0, 10.0, 16.0, 0.4, 40.0)))}
 _SONNET_45 = {"standard": dict(zip(_ANTH_PRICES, (3.0, 3.75, 6.0, 0.3, 15.0)))}
 API_LIST_PRICES = {
     "claude-fable-5-2": {"standard": dict(zip(_ANTH_PRICES, (8.0, 10.0, 16.0, 0.2, 40.0))),
                          "fast": dict(zip(_ANTH_PRICES, (16.0, 20.0, 32.0, 0.4, 80.0)))},
     "claude-fable-5-1": {"standard": dict(zip(_ANTH_PRICES, (10.0, 12.5, 20.0, 0.25, 50.0)))},
     "claude-fable-5": {"standard": dict(zip(_ANTH_PRICES, (10.0, 12.5, 20.0, 1.0, 50.0)))},
-    "claude-opus-5-5": {"standard": dict(zip(_ANTH_PRICES, (4.0, 5.0, 8.0, 0.2, 20.0))),
-                        "fast": dict(zip(_ANTH_PRICES, (8.0, 10.0, 16.0, 0.4, 40.0)))},
+    "claude-opus-5-6": _OPUS_55, "claude-opus-5-5": _OPUS_55,
     "claude-opus-5": _OPUS_48, "claude-opus-4-8": _OPUS_48,
     "claude-opus-4-7": _OPUS_45, "claude-opus-4-6": _OPUS_45,
     "claude-opus-4-5": _OPUS_45, "claude-opus-4-5-20251101": _OPUS_45,

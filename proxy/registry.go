@@ -21,7 +21,7 @@ package main
 // main() ONLY so tests stay hermetic; "off"/"0" disables). A JSON array of
 // entries:
 //
-//	[{"name": "opus-5-5", "display": "Claude Opus 5.5 (1M)", "type": "anthropic",
+//	[{"name": "opus-5-6", "display": "Claude Opus 5.6 (1M)", "type": "anthropic",
 //	  "context_window": 1000000}]
 //
 // No file => an empty registry ("legacy"): only the class rows advertise.
