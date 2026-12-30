@@ -1,6 +1,6 @@
 # Privacy
 
-*For members of the hive at apiary.wtf. Plain words, no fine print. Last changed 2026-12-12.*
+*For members of the hive at apiary.wtf. Plain words, no fine print. Last changed 2026-12-29.*
 
 Apiary sits between your coding agent and your AI accounts. Everything your
 agent sends flies through it. So you deserve a straight answer to two
@@ -76,6 +76,21 @@ draw on the pool on their Classes page. Both have to say yes. Then:
 - **Your own machine serving you** leaves a receipt too, which counts on
   neither side of the pool.
 
+## If you publish web pages
+
+Your agents can put web pages online for you. You can see them all on your
+Sites page.
+
+- **A published page is public.** Anyone with its address can open it,
+  without signing in. Search engines are asked not to list it.
+- **The address has your space's name in it,** the one you chose.
+- **Only your own agents publish to your space,** and only you can take a page
+  down, go back to an earlier version or delete it. The operator runs the
+  server the files are on, so they could read them, a page you took down
+  included.
+- **Visits leave a trace.** The web server's visitor log notes a visitor's IP
+  address and browser, as it does for visits to apiary.wtf.
+
 ## Everything Apiary keeps, and why
 
 | What | Why | For how long |
@@ -88,6 +103,7 @@ draw on the pool on their Classes page. Both have to say yes. Then:
 | Receipts of jobs machines served (see "If you use the pool") | So each side can see what it served and drew | For good, for now |
 | Your AI accounts' keys and sign-ins, locked | To send your requests | Until you disconnect that account |
 | What each provider says about your account: its email, plan, limits and usage | To pick an account with room to spare | Until you disconnect that account |
+| The web pages your agents published, the last five versions of each, and which agent or session published them | To show them, and so you can go back | Until you delete them |
 | Who changed your settings, what changed, and when | So nothing changes behind your back | While you're a member |
 | The trip log | Your usage page, and fixing problems | 30 days |
 | Your AI accounts' emails, in the server's logs and usage charts | Fixing problems | Logs roll over as they fill; charts last 90 days |
@@ -121,6 +137,7 @@ There's no button yet. Ask the operator, and right away:
 
 - your AI accounts' keys, and everything about those accounts, are deleted;
 - your sign-ins and passkeys are deleted;
+- the web pages you published go offline and are deleted;
 - your name, your email and your machines' names are wiped;
 - your machines are forgotten, and stop serving anyone.
 
