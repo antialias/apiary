@@ -488,6 +488,28 @@ func (tn *tenant) ledgerHoldTo(h *ledgerHold, amount float64) {
 	}
 }
 
+// ledgerHoldRaise raises a hold to amount when the upstream names a higher
+// maximum than the price table did, if check admits the dial at that amount
+// on the same pot. The hold itself is out of the ledger view check reads, so
+// it is not counted twice; both happen under ledgerMu, as the reservation
+// did. A dial not admitted keeps its hold as it was: the caller still has a
+// task to cancel and a charge to enter. The check is returned for its words.
+func (tn *tenant) ledgerHoldRaise(h *ledgerHold, amount float64, now time.Time, check func(*checkLedger) dialCheck) (c dialCheck, raised bool) {
+	if h == nil {
+		return dialCheck{}, false
+	}
+	tn.ledgerMu.Lock()
+	defer tn.ledgerMu.Unlock()
+	delete(tn.ledgerHolds, h)
+	defer func() { tn.ledgerHolds[h] = struct{}{} }()
+	c = check(tn.ledgerViewLocked(unixSeconds(now)))
+	if !c.paid() || c.Pot != h.pot {
+		return c, false
+	}
+	h.amount = max(h.amount, amount)
+	return c, true
+}
+
 func (tn *tenant) ledgerRelease(h *ledgerHold) {
 	tn.ledgerMu.Lock()
 	delete(tn.ledgerHolds, h)
