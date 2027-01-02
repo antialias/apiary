@@ -82,11 +82,18 @@ type refusal struct {
 	// sent none: an invalid refusal reaches the client with it.
 	code string
 	body []byte // the buffered body (nil when none was read)
+	// moves: an image request's refusal the next member is tried after,
+	// though its class alone would stop the walk (imageRefusal).
+	moves bool
 }
 
 // walks: the classes the walk moves on from (§2.6). degraded is the health
-// ladder's, and invalid goes back to the client.
+// ladder's, and invalid goes back to the client, except an image request's
+// (moves).
 func (r refusal) walks() bool {
+	if r.moves {
+		return true
+	}
 	switch r.class {
 	case refSpent, refUnpaid, refNotEntitled, refThrottled, refWrongMember:
 		return true
@@ -96,15 +103,64 @@ func (r refusal) walks() bool {
 
 // records: the classes that write a record (wrong_member and invalid are no
 // usage fact about anyone).
-func (r refusal) records() bool { return r.walks() && r.class != refWrongMember }
+func (r refusal) records() bool { return r.walks() && !r.moves && r.class != refWrongMember }
 
-// rungRefusal classifies member m's response by its provider's adapter. It
-// buffers the body only for the statuses an adapter reads, so a 200 stream is
-// never touched; nil and 2xx-3xx are no refusal.
+// imageAsked says whether resp answers an image request.
+func imageAsked(resp *http.Response) bool {
+	if resp.Request == nil {
+		return false
+	}
+	info, ok := resp.Request.Context().Value(infoKey).(reqInfo)
+	return ok && info.classCtx != nil && info.classCtx.image != nil
+}
+
+// imageRefusal lets an image request move on from a refusal a chat request
+// stops at. An image class's members draw one request through different APIs,
+// each with a body this proxy's own adapter wrote, so a 400 is as likely the
+// adapter's (a field the model no longer takes) as the caller's; and a
+// sign-in one provider refuses says nothing about the next. Neither is
+// recorded, and when no member is left the last answer goes back as it came:
+// a request that really is bad still reads as the client's own 400. A prompt
+// blocked as unsafe never moves on.
+func imageRefusal(r refusal, resp *http.Response) refusal {
+	switch sc := resp.StatusCode; {
+	case r.class == refInvalid:
+		r.moves = !promptBlocked(r.code)
+	case r.class == "" && (sc == http.StatusUnauthorized || sc == http.StatusForbidden):
+		r.body = bufferResp(resp)
+		r.class, r.moves, r.detail = refWrongMember, true, refDetail(r.body, "sign-in refused")
+	}
+	return r
+}
+
+// promptBlocked says whether an invalid refusal's code is a provider's word
+// that the prompt, or a picture sent with it, is unsafe: OpenAI's, the image
+// hosts', Google's (googleBlocked) and Runway's.
+func promptBlocked(code string) bool {
+	switch code {
+	case "moderation_blocked", "content_policy_violation", "invalid_prompt", "prompt_blocked":
+		return true
+	}
+	return strings.HasPrefix(code, "SAFETY.")
+}
+
+// rungRefusal classifies member m's response by its provider's adapter, and
+// then, for an image request, by imageRefusal. It buffers the body only for
+// the statuses an adapter reads, so a 200 stream is never touched; nil and
+// 2xx-3xx are no refusal.
 func (tn *tenant) rungRefusal(m classMemberPref, resp *http.Response) refusal {
 	if resp == nil || resp.StatusCode < 400 {
 		return refusal{}
 	}
+	r := tn.adapterRefusal(m, resp)
+	if imageAsked(resp) {
+		r = imageRefusal(r, resp)
+	}
+	return r
+}
+
+// adapterRefusal is the member's provider's own reading of a refusal.
+func (tn *tenant) adapterRefusal(m classMemberPref, resp *http.Response) refusal {
 	now := nowFn()
 	switch memberWireName(m) {
 	case "anthropic":
@@ -298,7 +354,8 @@ func codexBodyMessage(body []byte) string {
 // is: the walk moves on, and the record holds until the owner's re-check.
 //
 // 401 and 403 are auth, which the wire re-auths once (tripWithReauth) and
-// classify stops on; any other 4xx is invalid, with codex's error.code.
+// classify stops on; any other 4xx is invalid, with codex's error.code. An
+// image request moves on from both (imageRefusal).
 func codexRefusal(resp *http.Response, model string, now time.Time) refusal {
 	sc := resp.StatusCode
 	if sc >= 500 {

@@ -1561,7 +1561,9 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 		if !opt.health {
 			note(cc.member, servedAccount(cc.member, memberEff(cc.member, info.poolAccount)), info.check, resp, ref)
 		}
-		if info.poolAccount != "" {
+		// A 400 (an image request's) is about the body, which another account
+		// would be sent too: straight on to the next member.
+		if info.poolAccount != "" && ref.class != refInvalid {
 			if alt, _, ok := tn.providerMemberDial(cc.member, "", false, countTokens, nowFn()); ok && alt != info.poolAccount {
 				if req2, eff2, ac, ok := t.rebuildForMember(req, cc, cc.member, alt, false); ok {
 					log.Printf("⚠️  429 on %s — retrying class member %s on pool account %s check=%s",
@@ -1703,7 +1705,7 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 // refusalCross is the cross announcement's reason for a refusal the walk moves on
 // from: its status and its class (§2.6).
 func refusalCross(resp *http.Response, ref refusal) string {
-	if ref.class == refWrongMember {
+	if ref.class == refWrongMember && !ref.moves {
 		return "client-shape rejection — mid-request member failover"
 	}
 	status := 0

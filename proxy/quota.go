@@ -249,7 +249,8 @@ func (tn *tenant) routerDryClause() string {
 // then its own failover.
 //
 // The last refusal is classified by the member that gave it. A wrong-member
-// refusal (#90) is not a usage fact about anyone, and a throttle is not
+// refusal (#90), or an image request's 400 or refused sign-in, is not a usage
+// fact about anyone, and a throttle is not
 // exhaustion (a throttled account's check still admits it): both are
 // surfaced intact.
 func classExhaustAfterWalk(cc *classRoute, last *http.Response) *http.Response {
@@ -261,7 +262,7 @@ func classExhaustAfterWalk(cc *classRoute, last *http.Response) *http.Response {
 		return nil
 	}
 	tn := cc.tenant
-	if ref := tn.rungRefusal(m, last); !ref.walks() || ref.class == refWrongMember {
+	if ref := tn.rungRefusal(m, last); !ref.walks() || ref.moves || ref.class == refWrongMember {
 		return nil
 	}
 	u := tn.classUnavailable(cc.members, cc.classReq, nowFn())

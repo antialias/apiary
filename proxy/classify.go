@@ -151,6 +151,10 @@ func classify(m classMemberPref, ctx context.Context, resp *http.Response, err e
 		// fewer. degraded and invalid keep their wire's rows below.
 		out.sig, out.ladder, out.evidence = sigQuota, ladderWalkQuota, evNone
 		switch {
+		case w == "codex" && (resp.StatusCode == 401 || resp.StatusCode == 403):
+			out.row, out.sig = "9", sigAuth // an image request's: still an auth failure, and it walks
+		case ref.class == refInvalid:
+			out.row, out.sig = "14", sigClient // an image request's: this member's 400, the next is tried
 		case ref.class == refWrongMember:
 			out.row, out.sig = "14", sigClient // #90: the client's shape, not capacity — still walks
 		case resp.StatusCode == 403:
