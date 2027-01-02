@@ -567,6 +567,27 @@ case("a ledger with no rule for runway_credit: unknown",
      pots={RW_POT: {"topup": "off", "budget": 100.0}},
      ledger=rw_ledger(10.0, tables={"codex_credit": RATE_TABLES["codex_credit"]}), request=req(5))
 
+# --- a refused sign-in: nothing serves, whatever the last reading said ---
+def signed_out(st):
+    """st after its provider refused the sign-in, renewed or not."""
+    return dict(st, sign_in="refused")
+
+SIGNED_OUT = chk("no", reason="sign_in")
+case("sign-in refused over a fresh open allowance: no, and no time",
+     route(LANE_OPUS), "personal", signed_out(anth()), SIGNED_OUT)
+case("sign-in refused over a spent allowance with credits on: no money is offered either",
+     route(GPT, pay=["gpt/credits"]), "gpt", signed_out(codex(used=100.0, allowed=False)), SIGNED_OUT,
+     pots={"gpt/credits": {"budget": None}}, ledger=ledger())
+case("sign-in refused and never measured: the sign-in, not unknown",
+     route(LANE_OPUS), "ghost", signed_out(anth(as_of=None)), SIGNED_OUT)
+case("sign-in refused over a stale reading: the sign-in, not unknown",
+     route(LANE_OPUS), "personal", signed_out(anth(as_of=NOW - 7200)), SIGNED_OUT)
+case("sign-in refused on an api account: its balance can't be used",
+     rw_route(), "runway", signed_out(runway()), SIGNED_OUT, pots={RW_POT: {"budget": None}},
+     ledger=rw_ledger(), request=req(5))
+case("sign_in null is a sign-in that works",
+     route(LANE_OPUS), "personal", dict(anth(), sign_in=None), chk("included"))
+
 def v(name, checks, want):
     return {"name": name, "checks": checks, "want": want}
 
@@ -935,6 +956,26 @@ ucase("image, gpt blocked over a spent window with a usable reset: blocked wins,
       body([{"route": IMG, "accounts": [acc("gpt", "blocked", None, None)]}], None, None, [],
            retryable=False),
       given={IMG: {"gpt": BLOCKED}}, request=req(None))
+
+# A refused sign-in (§2.8): no time, and the one option is signing in again,
+# never the account's money or resets, which the same refusal would meet.
+def sign_in_opt(rid, account):
+    return opt("sign_in", rid, account, None, f"sign in to {account} again")
+
+ucase("image, gpt signed out alone: sign in again, not retryable",
+      [urt(IMG, ["gpt"], pay=["gpt/credits"])],
+      {"gpt": signed_out(codex(used=100.0, allowed=False, credits=False, events=[CREDIT]))},
+      body([{"route": IMG, "accounts": [acc("gpt", "sign_in", None, None)]}], None, None,
+           [sign_in_opt(IMG, "gpt")], retryable=False),
+      request=req(None))
+ucase("image, gpt signed out beside runway's refill: the refill's time, and both options",
+      [urt(IMG, ["gpt"], pay=["gpt/credits"]), rw_urt()],
+      {"gpt": signed_out(codex(used=10.0)), "runway": runway(balance=0.0)},
+      body([{"route": IMG, "accounts": [acc("gpt", "sign_in", None, None)]},
+            {"route": RW_C, "accounts": [acc("runway", "balance", NOW - 60 + H, None)]}], NOW - 60 + H,
+           "derived", [sign_in_opt(IMG, "gpt"),
+                       opt("fund", RW_C, "runway", RW_POT, f"add money to {RW_POT}")]),
+      pots=TOPUP_ON, request=req(5))
 
 def dump(cases, verdicts=(), paid_orders=(), unavailable=(), comment=None):
     """Write one golden document to stdout; a sibling generator with cases of

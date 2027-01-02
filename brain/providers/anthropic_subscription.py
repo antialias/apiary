@@ -281,6 +281,24 @@ def _proxy_refused(t, name, refused_fp):
         core._poll_wakeup.set()
 
 
+def _renew_refused(t, name, refused):
+    """The token to ask with again after the usage endpoint answered 401 to
+    `refused`: the account's current one when that has moved on, else a renewed
+    one. A token a forced refresh minted under FORCED_REFRESH_MIN_S ago is not
+    renewed again (_proxy_refused keeps the same clock): its refusal stands."""
+    now = time.time()
+    with t.refresh_lock:
+        current = (_st(t).creds.get(name) or {}).get("access_token")
+        if current and current != refused:
+            return current
+        with _st(t).proxy_refusals_lock:
+            last = _st(t).forced_refresh_at.get(name)
+            if last is not None and now - last < FORCED_REFRESH_MIN_S:
+                return refused
+            _st(t).forced_refresh_at[name] = now
+        return _refresh(t, name, why="forced: usage refused")
+
+
 def poll_account(t, name, known_meta=None):
     """Return one Anthropic account's poll result (never raises); its reading
     is the §1.5 normalized reading (_anthropic_reading), None on a failure.
@@ -297,6 +315,8 @@ def poll_account(t, name, known_meta=None):
     except urllib.error.HTTPError as e:
         out["http"] = e.code
         out["err"] = f"refresh HTTP {e.code} (account authorization rejected)"
+        if e.code in (400, 401):
+            out["sign_in"] = core.SIGN_IN_REFUSED
         return out
     except Exception as e:  # noqa: BLE001
         out["err"] = f"refresh {type(e).__name__}: {e}"
@@ -314,15 +334,29 @@ def poll_account(t, name, known_meta=None):
             core.log(f"{name}: profile lookup failed (HTTP {e.code}); labeling by config name")
         except Exception as e:  # noqa: BLE001
             core.log(f"{name}: profile lookup failed ({e}); labeling by config name")
+    renewing = False
     try:
         # ?cedar_ember=1 adds the reset programs to the same read; never
         # at_wall=1, which asks the provider for the at-limit offer.
-        out["reading"] = core._anthropic_reading(_get(USAGE_PATH, token), out["ts"], out["tier"])
+        try:
+            raw = _get(USAGE_PATH, token)
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                raise
+            # Refused mid-lifetime: renewed once and asked again, so a 401
+            # that is left is the sign-in's and not one token's.
+            renewing = True
+            token = _renew_refused(t, name, token)
+            renewing = False
+            raw = _get(USAGE_PATH, token)
+        out["reading"] = core._anthropic_reading(raw, out["ts"], out["tier"])
         out["ok"] = 1
     except urllib.error.HTTPError as e:
         out["http"] = e.code
-        out["err"] = f"usage HTTP {e.code}"
+        out["err"] = f"{'refresh' if renewing else 'usage'} HTTP {e.code}"
         out["retry_after"] = core._retry_after(e)
+        if e.code == 401 or (renewing and e.code == 400):
+            out["sign_in"] = core.SIGN_IN_REFUSED
     except Exception as e:  # noqa: BLE001
         out["err"] = f"usage {type(e).__name__}: {e}"
     return out

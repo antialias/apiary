@@ -909,14 +909,16 @@ func (tn *tenant) standingRead(account string, now time.Time) *acctStanding {
 // mergeStandings is §2.7's merge of a fresh /preferred accounts{} over the
 // last one: per account the later as_of wins, so a brain that restarted and
 // has not polled yet (as_of null) does not blank a standing this proxy holds.
-// The brain's schedule (next_poll_at) and the owner's re-check
-// (recheck_epoch) are always the new ones. An account the
+// The brain's schedule (next_poll_at), the owner's re-check
+// (recheck_epoch) and whether the sign-in is refused (sign_in: no reading
+// comes of a refused one, so no as_of dates it) are always the new ones. An
+// account the
 // brain no longer serves is gone.
 func mergeStandings(prev, next map[string]acctStanding) map[string]acctStanding {
 	out := make(map[string]acctStanding, len(next))
 	for a, n := range next {
 		if p, had := prev[a]; had && p.AsOf != nil && (n.AsOf == nil || *n.AsOf < *p.AsOf) {
-			p.NextPollAt, p.RecheckEpoch = n.NextPollAt, n.RecheckEpoch
+			p.NextPollAt, p.RecheckEpoch, p.SignIn = n.NextPollAt, n.RecheckEpoch, n.SignIn
 			n = p
 		}
 		out[a] = n

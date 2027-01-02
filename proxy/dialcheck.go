@@ -102,7 +102,11 @@ type acctStanding struct {
 	// RecheckEpoch is the owner's last re-check of the account (POST
 	// /recheck): every refusal record on it older than this ends (§2.6).
 	RecheckEpoch *float64 `json:"recheck_epoch"`
-	Allowance    struct {
+	// SignIn is signInRefused while the provider refuses the account's
+	// credential, renewed or not, "" otherwise: the brain's poll says so, and
+	// a good poll or a new sign-in ends it.
+	SignIn    string `json:"sign_in"`
+	Allowance struct {
 		// Open is the provider's own gate (codex rate_limit.allowed); nil
 		// where the windows alone decide (Anthropic, Kimi).
 		Open    *bool                  `json:"open"`
@@ -598,8 +602,16 @@ func allowanceState(st *acctStanding, ws []checkWindow, now float64) (open int, 
 	return 1, nil
 }
 
+// signInRefused is a standing's sign_in while its credential is refused, and
+// whySignIn the reason of the `no` it gives.
+const (
+	signInRefused = "refused"
+	whySignIn     = "sign_in"
+)
+
 // evalDialCheck is §1.6 steps 1-4 for one (route, account) and one request,
-// at now (epoch seconds), with the budget gate at the paid step (§1.7).
+// at now (epoch seconds), with the budget gate at the paid step (§1.7), after
+// the account's sign-in: a refused one can serve nothing.
 // Entitlement (step 5) has no reading before C9, and every request is
 // admitted by the allowance until a reading says otherwise, so neither
 // appears yet. req is the request (its zero value the brain's own check:
@@ -608,6 +620,11 @@ func allowanceState(st *acctStanding, ws []checkWindow, now float64) (open int, 
 // anthropic-api): then the allowance walk below is the whole answer, as for
 // any open allowance. Mirrors the brain's dial_check line for line.
 func evalDialCheck(r routePolicy, account string, st *acctStanding, pots map[string]potSettings, ledger *checkLedger, staleMax, now float64, req checkRequest) dialCheck {
+	if st != nil && st.SignIn == signInRefused {
+		// Whatever its last reading said: nothing it holds can be used until
+		// the owner signs in again, and no time ends that.
+		return dialCheck{Check: checkNo, Reason: whySignIn, Basis: "fresh"}
+	}
 	if st == nil || st.AsOf == nil {
 		var next checkUntil
 		if st != nil {

@@ -6606,6 +6606,180 @@ class TestAnthropicReauthGrant(AuthHTTP):
         self.assertNotIn(state, T.reauth_pending, "consumed even on refusal — one-shot")
 
 
+class TestRefusedSignIn(AuthHTTP):
+    """An account whose sign-in its provider refuses can serve nothing, whatever
+    its last reading said. A poll says so, after one renewal, and a good poll or
+    a new sign-in ends it."""
+
+    def setUp(self):
+        reset(acct(ACCT_A, 30), acct(ACCT_B, 45))
+        with T.poll_health_lock:
+            epochs = dict(T.recheck_epochs)
+        self.addCleanup(restore_recheck_epochs, epochs)
+        self.addCleanup(T.poll_schedule.clear)
+        self.addCleanup(T.poll_fails.clear)
+        self.addCleanup(clear_openai_creds)
+        self.calls = []
+        self.usage, self.renewal = [], []  # answers in order; the last one repeats
+        orig = ex.urlopen
+        self.addCleanup(setattr, ex, "urlopen", orig)
+        ex.urlopen = self.stub
+        self.targets = {}
+        mock.patch.object(ex, "_provider_poll_targets", lambda t: self.targets).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def stub(self, req, timeout=0):
+        token = req.full_url in (psub.TOKEN_URL, pcodex.OPENAI_TOKEN_URL)
+        self.calls.append("renew" if token else "read")
+        answers = self.renewal if token else self.usage
+        got = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(got, BaseException):
+            raise got
+        return _Resp(got)
+
+    READ = {"five_hour": {"utilization": 1.0}, "seven_day": {"utilization": 2.0}}
+    RENEWED = {"access_token": "fresh", "expires_in": 28800, "refresh_token": "rotated"}
+
+    def claude(self, usage, renewal=()):
+        self.calls, self.usage, self.renewal = [], list(usage), list(renewal) or [self.RENEWED]
+        psub._st(T).forced_refresh_at.clear()
+        psub._st(T).creds[ACCT_A].update(access_token="tok-" + ACCT_A, expires_at=time.time() + 9999)
+        return psub.poll_account(T, ACCT_A, {"email": ACCT_A, "tier": "max"})
+
+    def test_a_claude_token_refused_mid_life_is_renewed_once(self):
+        res = self.claude([_http_error(401), self.READ])
+        self.assertEqual((res["ok"], res.get("sign_in")), (1, None))
+        self.assertEqual(self.calls[:3], ["read", "renew", "read"])
+
+    def test_what_says_a_claude_sign_in_is_refused(self):
+        for name, usage, renewal, want in (
+                ("the renewed token is refused too", [_http_error(401)], [], "refused"),
+                ("the renewal is refused, 400", [_http_error(401)], [_http_error(400)], "refused"),
+                ("the renewal is refused, 401", [_http_error(401)], [_http_error(401)], "refused"),
+                ("the renewal's server failed", [_http_error(401)], [_http_error(503)], None),
+                ("the read asked wrongly", [_http_error(400)], [], None),
+                ("the read was throttled", [_http_error(429)], [], None),
+                ("the renewed read was throttled", [_http_error(401), _http_error(429)], [], None),
+                ("no answer", [urllib.error.URLError("down")], [], None)):
+            with self.subTest(name):
+                res = self.claude(usage, renewal)
+                self.assertEqual((res["ok"], res.get("sign_in")), (0, want))
+
+    def test_a_claude_token_due_for_renewal_whose_renewal_is_refused(self):
+        for code, want in ((400, "refused"), (401, "refused"), (429, None), (503, None)):
+            with self.subTest(code):
+                self.usage, self.renewal = [self.READ], [_http_error(code)]
+                psub._st(T).creds[ACCT_A]["expires_at"] = 0
+                self.assertEqual(psub.poll_account(T, ACCT_A).get("sign_in"), want)
+
+    def test_a_refused_claude_token_is_renewed_at_most_once_a_minute(self):
+        self.claude([_http_error(401)])
+        self.assertEqual(self.calls.count("renew"), 1)
+        res = psub.poll_account(T, ACCT_A)
+        self.assertEqual((self.calls.count("renew"), res.get("sign_in")), (1, "refused"))
+
+    def gpt(self, usage, renewal):
+        clear_openai_creds()
+        seed_openai_creds()
+        self.calls, self.usage, self.renewal = [], list(usage), list(renewal)
+        return pcodex.poll_gpt(T)
+
+    def test_what_says_a_chatgpt_sign_in_is_refused(self):
+        for name, usage, renewal, want in (
+                ("the renewed token is refused too", [_http_error(401)], [self.RENEWED], "refused"),
+                ("the renewal is refused, 400", [_http_error(401)], [_http_error(400)], "refused"),
+                ("the renewal is refused, 401", [_http_error(401)], [_http_error(401)], "refused"),
+                ("the renewal's server failed", [_http_error(401)], [_http_error(503)], None),
+                ("the read asked wrongly", [_http_error(400)], [self.RENEWED], None),
+                ("the renewed read asked wrongly", [_http_error(401), _http_error(400)],
+                 [self.RENEWED], None),
+                ("the read was throttled", [_http_error(429)], [self.RENEWED], None)):
+            with self.subTest(name):
+                res = self.gpt(usage, renewal)
+                self.assertEqual((res["ok"], res.get("sign_in")), (0, want))
+
+    def test_a_chatgpt_token_due_for_renewal_whose_renewal_is_refused(self):
+        for code, want in ((400, "refused"), (401, "refused"), (503, None)):
+            with self.subTest(code):
+                clear_openai_creds()
+                seed_openai_creds(access_token="", expires_at=0)
+                self.usage, self.renewal = [wham_usage()], [_http_error(code)]
+                self.assertEqual(pcodex.poll_gpt(T).get("sign_in"), want)
+
+    # --- what the brain does with it ---
+
+    def poll(self, *answers, renewal=None):
+        self.usage, self.renewal = list(answers), [renewal or self.RENEWED]
+        psub._st(T).forced_refresh_at.clear()
+        with T.poll_health_lock:
+            T.poll_schedule.clear()
+            T.poll_schedule[ACCT_B] = time.time() + 900
+        ex._poll_pass(T)
+
+    def standing(self, name=ACCT_A, provider="anthropic"):
+        with T.lock:
+            res = T.state.get(name)
+        return ex._account_standing(T, name, res, provider, time.time())
+
+    def check(self):
+        return ex.dial_check({"id": "r", "pay": [], "stop_at": None, "scope": None}, ACCT_A,
+                             self.standing(), {}, time.time())
+
+    def test_a_refused_sign_in_stops_the_account_until_a_good_poll(self):
+        self.assertEqual(self.check()["check"], "included")
+        self.poll(_http_error(401))
+        self.assertEqual(self.check(), {"check": "no", "pot": None, "reason": "sign_in",
+                                        "until": None, "basis": "fresh"})
+        self.assertIsNotNone(self.standing()["allowance"]["windows"], "its last reading is kept")
+        # A failure that says nothing of the sign-in leaves it refused.
+        self.poll(urllib.error.URLError("down"))
+        self.assertEqual(self.check()["reason"], "sign_in")
+        # It is still polled, so it ends by itself.
+        self.poll(self.READ)
+        self.assertEqual((self.standing()["sign_in"], self.check()["check"]), (None, "included"))
+
+    def test_a_restart_keeps_it(self):
+        self.poll(_http_error(401))
+        saved = json.loads(json.dumps(ex._readings_snapshot(T)))
+        with T.lock:
+            T.state.clear()
+        ex._restore_readings(T, saved)
+        self.assertEqual(self.check()["reason"], "sign_in")
+        self.assertIsNone(self.standing(ACCT_B)["sign_in"])
+
+    def test_signing_in_again_ends_it_before_the_next_poll(self):
+        self.poll(_http_error(401))
+        _, state = psub._reauth_begin(T, ACCT_A)
+
+        def answer(req, timeout=0):
+            if "oauth/token" in req.full_url:
+                return _Resp({"refresh_token": "fresh-rt", "access_token": "at"})
+            return _Resp({"account": {"email": ACCT_A}, "organization": {}})
+        ex.urlopen = answer
+        code, d = self.post("/auth/anthropic/complete", {"state": state, "code": "c"},
+                            key="test-switch-key")
+        self.assertEqual(code, 200, d)
+        self.assertIsNone(self.standing()["sign_in"])
+
+    def test_a_poll_from_before_the_new_sign_in_says_nothing_of_it(self):
+        seed_openai_creds()
+        self.targets = {"gpt": ("gpt", None)}
+
+        def refused_after_the_new_one(t, prev, account=None):
+            res = {"name": "gpt", "ok": 0, "ts": time.time(), "http": 401, "err": "usage HTTP 401",
+                   "retry_after": None, "reading": None, "kind": "provider", "provider": "gpt",
+                   "sign_in": "refused"}
+            time.sleep(0.01)
+            ex._advance_epoch(t, "gpt", time.time())  # as /auth/gpt/complete does
+            ex._sign_in_renewed(t, "gpt")
+            return res
+        with mock.patch.dict(ex.PROVIDERS["gpt"], poll=refused_after_the_new_one):
+            self.poll(self.READ)
+        self.assertIsNone((T.state.get("gpt") or {}).get("sign_in"))
+        with T.poll_health_lock:
+            self.assertNotIn("gpt", T.poll_schedule, "still due, for the new credential")
+
+
 class TestAuthPendingIsolation(AuthHTTP):
     """One flat grant store, provider-tagged: a state begun on one provider can
     never complete on another, and every take is one-shot."""
@@ -8224,9 +8398,10 @@ class TestStanding(PayBase):
     def test_anthropic_shape(self):
         reset(opus_spent())
         st = self.standing(ACCT_A)
-        self.assertEqual(set(st), {"provider", "kind", "as_of", "next_poll_at", "recheck_epoch",
+        self.assertEqual(set(st), {"provider", "kind", "as_of", "next_poll_at", "recheck_epoch", "sign_in",
                                    "source", "plan", "allowance", "money", "beside", "models"})
         self.assertIsNone(st["recheck_epoch"], "no owner re-check yet")
+        self.assertIsNone(st["sign_in"], "its sign-in works")
         self.assertEqual((st["provider"], st["kind"]), ("anthropic", "subscription"))
         self.assertEqual(st["plan"], {"label": "max", "basis": "derived"})
         self.assertIsNone(st["allowance"]["open"], "Anthropic states no gate of its own")

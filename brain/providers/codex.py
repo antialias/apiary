@@ -576,6 +576,8 @@ def poll_gpt(t, prev=None, account=None):
             out["err"] = f"token refresh HTTP {e.code}"
             out["retry_after"] = core._retry_after(e)
             if e.code != 401 or attempt:
+                if e.code in (400, 401):
+                    out["sign_in"] = core.SIGN_IN_REFUSED
                 return out
             _, creds = _openai_pool_entry(_load_openai_creds(t, force=True), account)
             if not creds or not creds.get("refresh_token"):
@@ -595,15 +597,21 @@ def poll_gpt(t, prev=None, account=None):
             out["retry_after"] = core._retry_after(e)
             return out
         # Access token rejected mid-lifetime: force one refresh and retry once.
+        renewing = True
         try:
             with t.refresh_lock:
                 tok = _oauth_refresh(creds, OPENAI_TOKEN_URL, OPENAI_CLIENT_ID,
                                      lambda: _persist_openai_creds(t))
+            renewing = False
             raw = _get_codex_usage(tok, account_id)
         except urllib.error.HTTPError as e2:
+            # The renewal's own refusal, or the renewed token's: the sign-in's
+            # either way, and not one token's.
             out["http"] = e2.code
-            out["err"] = f"usage HTTP {e2.code}"
+            out["err"] = f"{'token refresh' if renewing else 'usage'} HTTP {e2.code}"
             out["retry_after"] = core._retry_after(e2)
+            if e2.code == 401 or (renewing and e2.code == 400):
+                out["sign_in"] = core.SIGN_IN_REFUSED
             return out
         except Exception as e2:  # noqa: BLE001
             out["err"] = f"usage {type(e2).__name__}: {e2}"

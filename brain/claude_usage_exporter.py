@@ -3300,9 +3300,10 @@ _WINDOW_SLOT_SLACK_S = 180
 
 # ---- switchover policy --------------------------------------------------------
 
-# What a restart keeps of each poll result: the last good reading and when it
-# was taken. Never a token: credentials live in the creds files alone.
-_READING_KEYS = ("name", "kind", "provider", "email", "tier", "good_ts", "reading", "source")
+# What a restart keeps of each poll result: the last good reading, when it was
+# taken, and a refused sign-in until the first poll says otherwise. Never a token: credentials live in the creds files alone.
+_READING_KEYS = ("name", "kind", "provider", "email", "tier", "good_ts", "reading", "source",
+                 "sign_in")
 
 
 def _readings_snapshot(t):
@@ -3881,8 +3882,16 @@ def _api_check(route, account, standing, pots, now, stale_max, ledger, request):
     return _check("paid", pot=pot_id, basis="unknown" if bal is None else basis)
 
 
+# A standing's sign_in when the provider refused the account's credential and a
+# renewal did not help (a driver's poll says so, and only for the credential that
+# serves), and the reason of the `no` it gives. None otherwise.
+SIGN_IN_REFUSED = "refused"
+WHY_SIGN_IN = "sign_in"
+
+
 def dial_check(route, account, standing, pots, now, stale_max=None, ledger=None, request=None):
-    """§1.6 steps 1-4 for one (route, account) and one request. Entitlement
+    """§1.6 steps 1-4 for one (route, account) and one request, after the
+    account's sign-in: a refused one can serve nothing. Entitlement
     (step 5) has no reading before C9, and every request is admitted by the
     allowance until a reading says otherwise, so neither appears here yet.
     request is {max_cost, outputs}: the most the request can charge in the
@@ -3891,6 +3900,10 @@ def dial_check(route, account, standing, pots, now, stale_max=None, ledger=None,
     output. An api account has its own walk (_api_check), unless its reading
     opens an allowance (an api key with no quota to read): then the allowance
     walk below is the whole answer, as for any open allowance."""
+    if (standing or {}).get("sign_in") == SIGN_IN_REFUSED:
+        # Whatever its last reading said: nothing it holds can be used until
+        # the owner signs in again, and no time ends that.
+        return _check("no", reason=WHY_SIGN_IN, basis="fresh")
     if not standing or standing.get("as_of") is None:
         return _check("no", reason="unknown", until=(standing or {}).get("next_poll_at"),
                       basis="unknown")
@@ -4063,6 +4076,9 @@ def _reply_options(route, account, standing, c, pots, ledger, now, request=None)
         return []
     out = []
     rid = route["id"]
+    if c["reason"] == WHY_SIGN_IN:
+        return [{"kind": "sign_in", "route": rid, "account": account, "pot": None,
+                 "action": f"sign in to {account} again"}]
     pid, pot = _pot_of(standing, account)
     listed = pid is not None and pid in (route.get("pay") or [])
     if pot is not None and c["reason"] in ("pay", "unknown") and pot.get("open") is True and not listed:
@@ -4169,9 +4185,10 @@ def unavailable_body(routes, checks, standings, now, pots, ledger, request=None)
             accounts.append({"account": a, "check": _check_label(c), "why": c.get("reason"),
                              "until": until, "basis": c["basis"], "window": window})
             # A blocked account (the plan refuses the model: the proxy's
-            # not_entitled record) waits on the owner as until_paid does: no
-            # time, no option, not retryable.
-            retryable = retryable or (until != "until_paid" and c.get("reason") != "blocked")
+            # not_entitled record) and one whose sign-in is refused wait on the
+            # owner as until_paid does: no time, not retryable.
+            retryable = retryable or (until != "until_paid" and
+                                      c.get("reason") not in ("blocked", WHY_SIGN_IN))
             if _is_time(until) and (at is None or until < at):
                 at, at_basis = until, _until_basis(st, window, until, c.get("reason"), now)
             options.extend(_reply_options(rt, a, st, c, pots, ledger, now, request))
@@ -4203,7 +4220,8 @@ def _account_standing(t, name, res, provider, now):
     included: the schedule itself, in the past while a due poll runs, so it
     and every check's until taken from it stay put between renders, as
     PREFERRED_CLOCK_ONLY needs), and the owner's last re-check (recheck_epoch, null for none:
-    the proxy drops the account's refusal records older than it, §2.6). A
+    the proxy drops the account's refusal records older than it, §2.6), and
+    whether the provider refuses its sign-in (sign_in, SIGN_IN_REFUSED or null). A
     failed poll keeps the last good reading and good_ts (poller),
     so a failure ages the standing rather than blanking it. Each window
     carries its own as_of (quota-model 64 §5): the poll's, or that of the
@@ -4219,6 +4237,7 @@ def _account_standing(t, name, res, provider, now):
                 "as_of": (res or {}).get("good_ts") if rd else None,
                 "next_poll_at": round(sched) if sched else None,
                 "recheck_epoch": epoch,
+                "sign_in": (res or {}).get("sign_in"),
                 "source": None, "plan": None,
                 "allowance": {"open": None, "open_basis": None, "windows": {}, "limits": {},
                               # Not read yet, which is not "offers none" (69 §2.6).
@@ -12855,6 +12874,14 @@ def _poll_pass(t):
                 if name not in loop["names"](t):
                     log(f"{name}: discarded poll of a removed account")
                     continue
+            if res.get("sign_in"):
+                with t.poll_health_lock:
+                    replaced = (t.recheck_epochs.get(name) or 0) > res["ts"]
+                if replaced:
+                    # Signed in again while this poll ran: it says nothing of
+                    # the new credential, and the account is still due.
+                    log(f"{name}: discarded a refused sign-in from before the new one")
+                    continue
             if res["ok"]:
                 _checked_events(res["reading"], name)
                 _events_count(t, res["reading"])
@@ -12872,6 +12899,11 @@ def _poll_pass(t):
                        else {"email": name, "tier": ""})
 
         with t.lock:
+            # A failed poll that says nothing of the sign-in (a timeout, a 429)
+            # leaves a refused one refused; only a good poll or a new sign-in
+            # (_sign_in_renewed, so the state now and not prev) ends it.
+            if not res["ok"] and not res.get("sign_in"):
+                res["sign_in"] = (t.state.get(name) or {}).get("sign_in")
             if not res["ok"] and prev and prev.get("reading"):
                 # transient failure: retain the last good reading so the gauges persist.
                 res["reading"] = prev["reading"]
@@ -12923,6 +12955,15 @@ def _poll_pass(t):
     if polled:
         with t.plock:
             _save_state(t)  # the readings, so a restart serves them with their age
+
+
+def _sign_in_renewed(t, account):
+    """The owner signed in to account again: what a poll said of the old
+    credential no longer holds. Its next poll, due at once, says about this one."""
+    with t.lock:
+        res = t.state.get(account)
+        if res and res.get("sign_in"):
+            t.state[account] = dict(res, sign_in=None)
 
 
 def _b64url(b):
@@ -14535,6 +14576,7 @@ class Handler(BaseHTTPRequestHandler):
             # its forget can't then drop the epoch this advance writes.
             with t.enrol_lock:
                 _advance_epoch(t, res["account"], time.time())
+                _sign_in_renewed(t, res["account"])
             _poll_wakeup.set()
         log(f"auth complete: {pid} account={res.get('account')} "
             f"enrolled={res.get('enrolled')}")

@@ -332,7 +332,8 @@ func TestThrottleDeranksAccount(t *testing.T) {
 
 // §2.7: per account the later as_of wins — a brain that restarted and has not
 // polled (as_of null) does not blank what this proxy holds; next_poll_at is
-// always the brain's newest; an account the brain no longer serves is gone.
+// always the brain's newest, and so is whether the sign-in is refused; an
+// account the brain no longer serves is gone.
 func TestMergeStandings(t *testing.T) {
 	t0 := time.Now().Truncate(time.Second)
 	held := standingAt("anthropic", t0, map[string]checkWindow{"seven_day": week(40, t0.Add(time.Hour))}, "")
@@ -352,6 +353,16 @@ func TestMergeStandings(t *testing.T) {
 	}
 	if _, has := got["gone"]; has {
 		t.Fatal("an account the brain dropped survived the merge")
+	}
+	// The held reading stays the later one; the sign-in is still the new word.
+	older.SignIn = signInRefused
+	got = mergeStandings(got, map[string]acctStanding{"c": older})
+	if c := got["c"]; c.SignIn != signInRefused || *c.Allowance.Windows["seven_day"].UsedPct != 40 {
+		t.Fatalf("c = %+v, want the held reading, signed out", c)
+	}
+	older.SignIn = ""
+	if c := mergeStandings(got, map[string]acctStanding{"c": older})["c"]; c.SignIn != "" {
+		t.Fatalf("c = %+v, want it signed in again", c)
 	}
 }
 

@@ -81,6 +81,9 @@ type unavailAccount struct {
 // no time and no owner option, and no money is dialled behind it.
 const whyBlocked = "blocked"
 
+// signInWords says why an account whose sign-in is refused can't serve.
+const signInWords = "its provider refuses its sign-in, and someone has to sign in again"
+
 // blockedWords says why a blocked account can't serve, for the provider it
 // is on, with the plan's label where one is known.
 func blockedWords(provider, plan string) string {
@@ -109,7 +112,7 @@ type unavailMember struct {
 
 // unavailOption is one owner action that would serve sooner (§2.8 item 1).
 type unavailOption struct {
-	Kind    string  `json:"kind"` // permit | enable | fund | budget | event
+	Kind    string  `json:"kind"` // permit | enable | fund | budget | event | sign_in
 	Route   string  `json:"route"`
 	Account string  `json:"account"`
 	Pot     *string `json:"pot"`
@@ -223,6 +226,10 @@ func replyOptions(r routePolicy, account string, st *acctStanding, c dialCheck, 
 		return nil
 	}
 	var out []unavailOption
+	if c.Reason == whySignIn {
+		return []unavailOption{{Kind: "sign_in", Route: r.ID, Account: account,
+			Action: "sign in to " + account + " again"}}
+	}
 	pid, pot := potOf(st, account)
 	listed := pid != "" && containsStr(r.Pay, pid)
 	if pot != nil && (c.Reason == "pay" || c.Reason == "unknown") && pot.Open != nil && *pot.Open && !listed {
@@ -363,9 +370,9 @@ func unavailableBody(routes []unavailRoute, checks map[string]map[string]dialChe
 				ua.Window = &w
 			}
 			m.Accounts = append(m.Accounts, ua)
-			// Blocked waits on the owner as until_paid does: no time, and
-			// not retryable (§2.8 item 2).
-			retryable = retryable || (!ua.Until.Paid && c.Reason != whyBlocked)
+			// Blocked and a refused sign-in wait on the owner as until_paid
+			// does: no time, and not retryable (§2.8 item 2).
+			retryable = retryable || (!ua.Until.Paid && c.Reason != whyBlocked && c.Reason != whySignIn)
 			if ua.Until.known() && (u.AvailableAt == nil || ua.Until.At < *u.AvailableAt) {
 				at, basis := ua.Until.At, untilBasis(st, strOrEmpty(ua.Window), ua.Until, c.Reason, now)
 				u.AvailableAt, u.AvailableBasis = &at, &basis
@@ -644,6 +651,9 @@ func (a unavailAccount) render(now time.Time) string {
 		}
 		return s
 	}
+	if *a.Why == whySignIn {
+		return a.Account + ": " + signInWords
+	}
 	s := a.Account + " " + *a.Why
 	if a.Window != nil {
 		s += " (" + windowLabel(*a.Window) + ")"
@@ -663,14 +673,14 @@ func (a unavailAccount) render(now time.Time) string {
 	return s
 }
 
-// allBlocked reports whether the reply has accounts and every one is
-// blocked: money can't serve it, only the owner (a plan that offers the
-// model).
-func (u *unavailable) allBlocked() bool {
+// allWhy reports whether the reply has accounts and every one is out for one
+// of whys. Blocked and a refused sign-in are the two money can't end: only the
+// owner can (a plan that offers the model, a new sign-in).
+func (u *unavailable) allWhy(whys ...string) bool {
 	n := 0
 	for _, m := range u.Members {
 		for _, a := range m.Accounts {
-			if a.Why == nil || *a.Why != whyBlocked {
+			if a.Why == nil || !containsStr(whys, *a.Why) {
 				return false
 			}
 			n++
@@ -690,8 +700,10 @@ func (u *unavailable) message(subject string, now time.Time) string {
 			" (" + basisWords(strOrEmpty(u.AvailableBasis)) + ").")
 	case u.retryable():
 		b.WriteString("No time is known: it may serve again once a reading says so; retry later.")
-	case u.allBlocked():
+	case u.allWhy(whyBlocked):
 		b.WriteString("No time is known: the provider refuses the model on this plan, so only an owner action would serve it.")
+	case u.allWhy(whyBlocked, whySignIn):
+		b.WriteString("No time is known: only an owner action would serve it.")
 	default:
 		b.WriteString("No time is known: only money or an owner action would serve it.")
 	}
