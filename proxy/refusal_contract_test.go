@@ -260,7 +260,7 @@ func TestEveryWireIsHeldToTheList(t *testing.T) {
 	}
 	for _, w := range wires {
 		if !have[w] && wiresWithNoContract[w] == "" {
-			t.Errorf("%s has no entry in providerContracts: say how it refuses, so the walk is checked against it", w)
+			t.Errorf("%s has no entry in providerContracts: say how it refuses, so the walk is checked against it (the other steps are in README.md, \"A new provider\")", w)
 		}
 	}
 }

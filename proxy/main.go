@@ -2631,6 +2631,7 @@ func requestHandler(proxy http.Handler) http.Handler {
 		// so no route can forward it.
 		pin := readAccountPin(r.Header)
 		r.Header.Del(accountPinHeader)
+		ctx = withMemberOnly(ctx, r.Header) // a class request's one member (member_proof.go), dropped likewise
 		if pin.set {
 			ctx = withAccountPin(ctx, pin)
 		}
@@ -3209,6 +3210,9 @@ func (tn *tenant) statusSnapshot() map[string]any {
 		// healthStatus takes the store's own mutex — a leaf, same rule as
 		// eventsStatus above. Minimal until T6 (#125).
 		"member_health": tn.healthStatus(),
+		// Per class member: whether its last real request worked, or that it
+		// was never tried (member_proof.go). Leaf mutexes only.
+		"member_proof": tn.proofStatus(),
 	}
 	for _, f := range tenantStatusExtras {
 		f(tn, out)

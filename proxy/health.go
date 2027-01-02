@@ -969,6 +969,7 @@ func (hs *hopScore) settle(out hopOutcome) {
 	if hs == nil || hs.cc == nil || hs.cc.tenant == nil || hs.cc.tenant.health == nil || hs.key == "" {
 		return
 	}
+	hs.cc.tenant.proof.note(hs.key, out)
 	out.key, out.lease = hs.key, hs.lease
 	if out.evidence == evNone && out.lease == nil {
 		return // nothing to write and no token to end — skip the fp/forced work

@@ -965,6 +965,17 @@ func (tn *tenant) routeClass(ce *registryEntry, sess string, q classReq, hdr htt
 	}
 	tn.pref.mu.RUnlock()
 	members = withRequest(members, q)
+	// The one member the request names (member_proof.go): nobody else is tried,
+	// and neither the session's binding nor the health verdict has a say.
+	members, notMember := onlyAsked(q.ctx, class, members)
+	if notMember != "" {
+		return classOutcome{eff: ce.renderedID(), refuse: notMember,
+			tag: " CLASS[" + class + "] UNROUTABLE (" + notMember + ")"}
+	}
+	onlyOne := memberOnlyFrom(q.ctx) != ""
+	if onlyOne {
+		bound, bindReason = members[0], "asked"
+	}
 	// /class-bind names the member and carries its configuration (the newest
 	// copy: a bind is fetched per session); the live view a dial reads (route,
 	// incumbent, targets, effective) is only on /preferred, so it comes from
@@ -1001,7 +1012,7 @@ func (tn *tenant) routeClass(ce *registryEntry, sess string, q classReq, hdr htt
 		hopKind = "pinned"
 	}
 	var lease *probeLease
-	enforced := healthEnforcedClass(class)
+	enforced := healthEnforcedClass(class) && !onlyOne
 	if enforced {
 		hl := tn.decideHealthRoute(q.context(), class, sess, bound, members, body, wireOpenAI, reqID, pinned)
 		switch {
@@ -1908,6 +1919,7 @@ func (tn *tenant) recordHopHead(cc *classRoute, m classMemberPref, out hopOutcom
 	if tn.health == nil || cc == nil || !out.final {
 		return
 	}
+	tn.proof.note(m.ID, out)
 	if out.sig == sigAuth {
 		tn.health.noteAuthFailure(m.ID)
 	}

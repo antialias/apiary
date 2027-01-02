@@ -113,6 +113,7 @@ type tenant struct {
 	// The degraded-member health store and its recovery runner (health.go);
 	// nil under SWITCH_HEALTH=off.
 	health         *healthStore
+	proof          *proofStore // member_proof.go; nil while the health axis is off
 	healthRecovery *recoveryRunner
 
 	// The ledger's own entries and holds (ledger.go).
@@ -427,6 +428,7 @@ func (tn *tenant) start() {
 		cfg.stateFile = healthStatePath(tn.id)
 		tn.health = loadHealthStore(cfg)
 		tn.health.tenantID = tn.id
+		tn.proof = loadProofStore(proofStatePath(cfg.stateFile))
 		tn.spawn(tn.healthTickLoop)
 		if healthRecoveryOn && healthEnforcedClass(recoveryClass) {
 			tn.healthRecovery = &recoveryRunner{tenant: tn,
