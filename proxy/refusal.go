@@ -18,12 +18,16 @@ package main
 //	unpaid        yes     (account, pot)
 //	not_entitled  yes     (account, entitlement), or (account, model)
 //	throttled     yes     short: Retry-After, else SWITCH_429_COOLDOWN; deranks
+//	sign_in       yes     short: SWITCH_429_COOLDOWN; the account is signed out
 //	wrong_member  yes     none: this member can't take this request
 //	degraded      health  none here: the health ladder (classify.go rows)
 //	invalid       no      none: the request itself is bad; the client gets it
 //
-// A refusal that is none of these (an auth failure on a wire that re-auths,
-// a 404 off the codex wire) has no class here and keeps classify's own row.
+// Every refusal has a class. An adapter names what only its provider's words
+// or headers say, and returns no class for the rest; refusalByStatus then
+// says what the bare status means, the same for every provider, so an adapter
+// that forgets a case still gets the shared answer. The list every provider is
+// held to is refusal_contract_test.go.
 
 import (
 	"encoding/json"
@@ -38,6 +42,7 @@ const (
 	refUnpaid      = "unpaid"
 	refNotEntitled = "not_entitled"
 	refThrottled   = "throttled"
+	refSignIn      = "sign_in"
 	refDegraded    = "degraded"
 	refWrongMember = "wrong_member"
 	refInvalid     = "invalid"
@@ -85,7 +90,14 @@ type refusal struct {
 	// moves: an image request's refusal the next member is tried after,
 	// though its class alone would stop the walk (imageRefusal).
 	moves bool
+	// auth: a 401 or 403 no adapter could name, which classify counts as a
+	// failed sign-in of the member (row 9).
+	auth bool
 }
+
+// codeClientShape is the code of Anthropic's refusal of the client's request
+// shape (#90): the one wrong_member that is about the client.
+const codeClientShape = "client_shape"
 
 // walks: the classes the walk moves on from (§2.6). degraded is the health
 // ladder's, and invalid goes back to the client, except an image request's
@@ -95,7 +107,7 @@ func (r refusal) walks() bool {
 		return true
 	}
 	switch r.class {
-	case refSpent, refUnpaid, refNotEntitled, refThrottled, refWrongMember:
+	case refSpent, refUnpaid, refNotEntitled, refThrottled, refSignIn, refWrongMember:
 		return true
 	}
 	return false
@@ -104,6 +116,15 @@ func (r refusal) walks() bool {
 // records: the classes that write a record (wrong_member and invalid are no
 // usage fact about anyone).
 func (r refusal) records() bool { return r.walks() && !r.moves && r.class != refWrongMember }
+
+// swapWords says what the refusal did to the account a request moves off, for
+// the switchover notice.
+func (r refusal) swapWords() string {
+	if r.class == refSignIn {
+		return "its sign-in was refused"
+	}
+	return "hit a usage limit (" + r.class + ")"
+}
 
 // imageAsked says whether resp answers an image request.
 func imageAsked(resp *http.Response) bool {
@@ -114,21 +135,57 @@ func imageAsked(resp *http.Response) bool {
 	return ok && info.classCtx != nil && info.classCtx.image != nil
 }
 
-// imageRefusal lets an image request move on from a refusal a chat request
-// stops at. An image class's members draw one request through different APIs,
-// each with a body this proxy's own adapter wrote, so a 400 is as likely the
-// adapter's (a field the model no longer takes) as the caller's; and a
-// sign-in one provider refuses says nothing about the next. Neither is
+// imageRefusal lets an image request move on from a 400 a chat request stops
+// at. An image class's members draw one request through different APIs, each
+// with a body this proxy's own adapter wrote, so a 400 is as likely the
+// adapter's (a field the model no longer takes) as the caller's. It is not
 // recorded, and when no member is left the last answer goes back as it came:
 // a request that really is bad still reads as the client's own 400. A prompt
 // blocked as unsafe never moves on.
-func imageRefusal(r refusal, resp *http.Response) refusal {
-	switch sc := resp.StatusCode; {
-	case r.class == refInvalid:
-		r.moves = !promptBlocked(r.code)
-	case r.class == "" && (sc == http.StatusUnauthorized || sc == http.StatusForbidden):
+func imageRefusal(r refusal) refusal {
+	r.moves = r.class == refInvalid && !promptBlocked(r.code)
+	return r
+}
+
+// refusalByStatus gives a refusal its adapter could not name the meaning of
+// its bare status, the same for every provider:
+//
+//   - 401, the sign-in is refused (a wire that can renew it already has,
+//     tripWithReauth): sign_in, which holds the account out for a while;
+//   - 402: unpaid, no pot named, so nothing is recorded;
+//   - 403, 404, 405 and 410: this account may not do this here, or this
+//     provider has no such model or door. Nothing says the request is bad, and
+//     the next member may serve it: wrong_member;
+//   - 408 and any 5xx: the provider is failing;
+//   - 429: throttled;
+//   - any other 4xx is the request's own: invalid, with the upstream's words.
+func refusalByStatus(r refusal, resp *http.Response) refusal {
+	sc := resp.StatusCode
+	if sc >= 500 {
+		r.class = refDegraded // its body is not read: a stream may still be failing
+		return r
+	}
+	if r.body == nil {
 		r.body = bufferResp(resp)
-		r.class, r.moves, r.detail = refWrongMember, true, refDetail(r.body, "sign-in refused")
+	}
+	if r.detail == "" {
+		r.detail = refDetail(r.body, http.StatusText(sc))
+	}
+	switch sc {
+	case http.StatusUnauthorized:
+		r.class, r.auth = refSignIn, true
+	case http.StatusPaymentRequired:
+		r.class = refUnpaid
+	case http.StatusForbidden:
+		r.class, r.auth = refWrongMember, true
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusGone:
+		r.class = refWrongMember
+	case http.StatusRequestTimeout:
+		r.class = refDegraded
+	case http.StatusTooManyRequests:
+		r.class = refThrottled
+	default:
+		r.class = refInvalid
 	}
 	return r
 }
@@ -144,22 +201,32 @@ func promptBlocked(code string) bool {
 	return strings.HasPrefix(code, "SAFETY.")
 }
 
-// rungRefusal classifies member m's response by its provider's adapter, and
-// then, for an image request, by imageRefusal. It buffers the body only for
-// the statuses an adapter reads, so a 200 stream is never touched; nil and
-// 2xx-3xx are no refusal.
+// rungRefusal classifies member m's response: by its provider's adapter, then
+// by its bare status where the adapter names nothing, and for an image request
+// by imageRefusal. nil and 2xx-3xx are no refusal, so a 200 stream is never
+// touched.
 func (tn *tenant) rungRefusal(m classMemberPref, resp *http.Response) refusal {
 	if resp == nil || resp.StatusCode < 400 {
 		return refusal{}
 	}
 	r := tn.adapterRefusal(m, resp)
+	if r.class == "" {
+		r = refusalByStatus(r, resp)
+	}
 	if imageAsked(resp) {
-		r = imageRefusal(r, resp)
+		r = imageRefusal(r)
 	}
 	return r
 }
 
-// adapterRefusal is the member's provider's own reading of a refusal.
+// accountRefusal is rungRefusal for a lane's own hop, which no class member
+// dialled: always Anthropic.
+func (tn *tenant) accountRefusal(resp *http.Response, model string) refusal {
+	return tn.rungRefusal(classMemberPref{Kind: "anthropic", Model: model}, resp)
+}
+
+// adapterRefusal is the member's provider's own reading of a refusal: no class
+// for one only its status tells.
 func (tn *tenant) adapterRefusal(m classMemberPref, resp *http.Response) refusal {
 	now := nowFn()
 	switch memberWireName(m) {
@@ -174,10 +241,6 @@ func (tn *tenant) adapterRefusal(m classMemberPref, resp *http.Response) refusal
 		if rw, ok := p.wire.(refusingWire); ok {
 			return rw.refusal(resp, m.Model)
 		}
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		b := bufferResp(resp)
-		return refusal{class: refThrottled, detail: "429", body: b}
 	}
 	return refusal{}
 }
@@ -204,19 +267,21 @@ func refDetailText(msg, fallback string) string {
 // name what refused, by meaning (C5): each rejected window is spent, keyed by
 // the window, or by the model where no reading carries it (an unmapped
 // token). A 429 that rejects no window, or carries no unified headers at all,
-// is a throttle; the client-shape 429 (#90) is wrong_member. The money
+// is a throttle; the client-shape 429 (#90) is wrong_member, and the proxy's
+// own 403 for a sign-in Anthropic refuses twice (reauthRefusedResponse) is
+// sign_in. The money
 // refusals (10 §4, A-D6) are unpaid on the credits pot, which no reading sees
 // (10 U6): usage credits out ("credit balance is too low", 400), billing
 // (402), the user-set spend limit ("specified API usage limits", 400), a
 // third-party app's "draw from your extra usage" (400), and the Console
 // tier's spend cap (429 enforced_spend_limit_reached, no unified headers:
-// money, not a throttle). Any other 400 is invalid.
+// money, not a throttle).
 func (tn *tenant) anthropicRefusal(resp *http.Response, model string, now time.Time) refusal {
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests:
 		b := bufferResp(resp)
 		if shapeRejected429(resp, b) {
-			return refusal{class: refWrongMember, detail: "client-shape rejection", body: b}
+			return refusal{class: refWrongMember, code: codeClientShape, detail: "client-shape rejection", body: b}
 		}
 		if strings.Contains(string(b), "enforced_spend_limit_reached") {
 			return refusal{class: refUnpaid, limits: []refLimit{{name: potCredits, kind: limPot}},
@@ -225,7 +290,7 @@ func (tn *tenant) anthropicRefusal(resp *http.Response, model string, now time.T
 		obs, ok := parseUnifiedRL(resp.Header, now, tn.currentScopes())
 		rej := obs.rejectedWindows()
 		if !ok || len(rej) == 0 {
-			return refusal{class: refThrottled, detail: "429 that named no rejected window", body: b}
+			return refusal{body: b}
 		}
 		r := refusal{class: refSpent, body: b}
 		var labels []string
@@ -261,10 +326,12 @@ func (tn *tenant) anthropicRefusal(resp *http.Response, model string, now time.T
 			return refusal{class: refUnpaid, limits: []refLimit{{name: potCredits, kind: limPot}},
 				detail: refDetail(b, "400 money refusal"), body: b}
 		}
-		return refusal{class: refInvalid, detail: refDetail(b, "400"), body: b}
-	}
-	if resp.StatusCode >= 500 {
-		return refusal{class: refDegraded}
+		return refusal{body: b}
+	case http.StatusForbidden:
+		if resp.Header.Get(signInHeader) == signInRefused {
+			b := bufferResp(resp)
+			return refusal{class: refSignIn, auth: true, detail: refDetail(b, "sign-in refused"), body: b}
+		}
 	}
 	return refusal{}
 }
@@ -353,22 +420,14 @@ func codexBodyMessage(body []byte) string {
 // model. So it is not_entitled for the member's model, as usage_not_included
 // is: the walk moves on, and the record holds until the owner's re-check.
 //
-// 401 and 403 are auth, which the wire re-auths once (tripWithReauth) and
-// classify stops on; any other 4xx is invalid, with codex's error.code. An
-// image request moves on from both (imageRefusal).
+// Any other status is refusalByStatus's, with codex's error.code.
 func codexRefusal(resp *http.Response, model string, now time.Time) refusal {
 	sc := resp.StatusCode
 	if sc >= 500 {
-		return refusal{class: refDegraded}
-	}
-	if sc == http.StatusUnauthorized || sc == http.StatusForbidden {
 		return refusal{}
 	}
 	b := bufferResp(resp)
-	if sc == http.StatusNotFound {
-		if strings.Contains(strings.ToLower(string(b)), "model") {
-			return refusal{class: refWrongMember, detail: refDetail(b, "404"), body: b}
-		}
+	if sc == http.StatusNotFound && !strings.Contains(strings.ToLower(string(b)), "model") {
 		return refusal{class: refDegraded, detail: refDetail(b, "404 (codex outage)"), body: b}
 	}
 	if sc == http.StatusBadRequest && codexModelNotOffered(b) {
@@ -388,7 +447,7 @@ func codexRefusal(resp *http.Response, model string, now time.Time) refusal {
 		e = *env.Detail
 	}
 	if sc != http.StatusTooManyRequests {
-		return refusal{class: refInvalid, detail: refDetail(b, http.StatusText(sc)), code: e.Code, body: b}
+		return refusal{code: e.Code, body: b}
 	}
 	detail := e.Message
 	if detail == "" {
@@ -449,15 +508,12 @@ func codexRefusal(resp *http.Response, model string, now time.Time) refusal {
 //     the poll reads (a lapsed account reads no usage);
 //   - "does not have access to <model>" and "supports only" are not_entitled
 //     for that model;
-//   - concurrency, burst and overload are throttles (K15), as is any other 429;
-//   - any other 403 is not a refusal it can name, and any 400 is invalid.
+//   - concurrency, burst and overload are throttles (K15), as is any other 429
+//     (refusalByStatus).
 //
 // The reset each names is the one its body or Retry-After says (quotaResetAt).
 func kimiRefusal(resp *http.Response, model string, now time.Time) refusal {
 	sc := resp.StatusCode
-	if sc >= 500 {
-		return refusal{class: refDegraded}
-	}
 	if sc != http.StatusForbidden && sc != http.StatusTooManyRequests && sc != http.StatusBadRequest {
 		return refusal{}
 	}
@@ -484,12 +540,6 @@ func kimiRefusal(resp *http.Response, model string, now time.Time) refusal {
 		return one(refNotEntitled, refLimit{name: modelLimit(model), kind: limModel})
 	case strings.Contains(l, "usage limit"):
 		return one(refSpent, refLimit{name: modelLimit(model), kind: limModel})
-	}
-	switch sc {
-	case http.StatusTooManyRequests:
-		return refusal{class: refThrottled, detail: detail, body: b}
-	case http.StatusBadRequest:
-		return refusal{class: refInvalid, detail: detail, body: b}
 	}
 	return refusal{body: b}
 }

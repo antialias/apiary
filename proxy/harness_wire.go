@@ -582,7 +582,7 @@ func (tn *tenant) reportTask(runID string, req taskReportReq, now time.Time) (in
 	}
 
 	// Non-walkable refusal (e.g. invalid request) or --prime: fail outright.
-	walkable := !run.prime && (ref.class == refSpent || ref.class == refThrottled || ref.class == refDegraded || ref.class == refWrongMember)
+	walkable := !run.prime && (ref.walks() || ref.class == refDegraded)
 	if !walkable {
 		if eventsArmed() {
 			publish(tn.id, "task_reported", map[string]any{

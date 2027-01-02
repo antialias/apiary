@@ -499,7 +499,13 @@ func (t *failoverTransport) anthropicReauth(req *http.Request, resp *http.Respon
 			log.Printf("%s — brain returned the same token; answered 403", head)
 		}
 		resp.Body.Close()
-		return reauthRefusedResponse(req, d.acct, msg), nil
+		refusedResp := reauthRefusedResponse(req, d.acct, msg)
+		if r.how == "failed" || (r.how == "quiet" && r.quietFor == reauthFailQuiet) {
+			// The brain could not be asked for a fresher copy: the copy is dead,
+			// which says nothing yet of the sign-in.
+			refusedResp.Header.Del(signInHeader)
+		}
+		return refusedResp, nil
 	}
 	if r.how == "replaced" {
 		log.Printf("%s — already re-fetched fp %s, retrying", head, fp("Bearer "+r.tok))
@@ -534,13 +540,20 @@ func (t *failoverTransport) anthropicReauth(req *http.Request, resp *http.Respon
 // permission_error, minted like unavailableResponse. Not a 401, which Claude
 // Code reads as its OWN login being bad (precedent: the anonymous-routed 403,
 // https_proxy_tls.go). The message's "switch proxy: " prefix marks it as the
-// proxy's own words, which a client's probe matches.
+// proxy's own words, which a client's probe matches, and signInHeader marks it
+// for the adapter (anthropicRefusal): this 403 is the sign-in's, where
+// Anthropic's own says the account may not do something.
 // reauthSeeWhere ends that message: how the owner re-signs the account. The
 // shared edition's is the brain image's accounts command (the brain serves no
 // page); an edition with its own accounts page names it from its init().
 var reauthSeeWhere = defaultReauthSeeWhere
 
 const defaultReauthSeeWhere = "Sign it in again: docker compose exec brain accounts sign-in claude <account>."
+
+// signInHeader is on the proxy's own reply to a sign-in the provider refused
+// for good (reauthRefusedResponse): "refused". A copy refused while the brain
+// could not be asked for another carries none.
+const signInHeader = "X-Switch-Sign-In"
 
 func reauthRefusedResponse(req *http.Request, acct, msg string) *http.Response {
 	if msg == "" {
@@ -554,6 +567,7 @@ func reauthRefusedResponse(req *http.Request, acct, msg string) *http.Response {
 	})
 	hd := http.Header{}
 	hd.Set("Content-Type", "application/json")
+	hd.Set(signInHeader, signInRefused)
 	return &http.Response{
 		StatusCode: http.StatusForbidden, Status: "403 Forbidden",
 		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,

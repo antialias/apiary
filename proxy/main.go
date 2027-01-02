@@ -1671,18 +1671,23 @@ func (t *failoverTransport) dispatch(req *http.Request, info reqInfo) (*http.Res
 	// The adapter classifies the refusal (refusal.go, §2.6); only the classes
 	// that walk swap the account. Anything else goes back as it came.
 	model := extractModel(body)
-	ref := tn.anthropicRefusal(resp, model, nowFn())
+	ref := tn.accountRefusal(resp, model)
 	if !ref.walks() {
 		return resp, err
 	}
 	if ref.class == refWrongMember {
-		// #90: Anthropic refused this CLIENT's request shape (subscription bearer
-		// + a non-Claude-Code system prompt), not the account's quota. Cooling or
-		// flipping the account would punish a healthy lane for a client that can
-		// never be served on it. Surface the 429 intact.
-		log.Printf("⚠️  429 on %s lane=%s is a client-shape rejection (message \"Error\", no ratelimit headers) — not capacity; no cooldown, no failover",
-			info.eff, info.lane)
+		// Nothing about this account: its siblings are the same provider and
+		// would say the same. #90: Anthropic refused this CLIENT's request shape
+		// (subscription bearer + a non-Claude-Code system prompt), not the
+		// account's quota. Or the client named a model or a door Anthropic has
+		// not got. Cooling or flipping the account would punish a healthy lane.
+		// Surface it intact.
+		log.Printf("⚠️  %d on %s lane=%s is not the account's (%s) — no cooldown, no failover",
+			resp.StatusCode, info.eff, info.lane, ref.detail)
 		return resp, err
+	}
+	if ref.class == refSignIn && strings.HasPrefix(info.eff, "manual:") {
+		return resp, err // the operator's inject file: no account of ours, nothing to move to
 	}
 	if strings.HasSuffix(req.URL.Path, "/count_tokens") {
 		// §2.2 row 20: count_tokens is free and asks entitlement only. Its
@@ -1719,7 +1724,7 @@ func (t *failoverTransport) dispatch(req *http.Request, info reqInfo) (*http.Res
 	st.mu.Lock()
 	st.switches++
 	st.mu.Unlock()
-	tn.announceSwitch(info.lane, info.eff, facct, "hit a usage limit ("+ref.class+") — auto-flipped mid-request")
+	tn.announceSwitch(info.lane, info.eff, facct, ref.swapWords()+" — auto-flipped mid-request")
 
 	req2 := req.Clone(withAnthDial(context.WithValue(req.Context(), servedCheckKey{}, fc), facct, body))
 	req2.Body = io.NopCloser(bytes.NewReader(body))
@@ -1729,7 +1734,7 @@ func (t *failoverTransport) dispatch(req *http.Request, info reqInfo) (*http.Res
 	if err2 == nil && resp2 != nil && resp2.StatusCode >= 400 {
 		// One swap keeps the ladder bounded; the second refusal is recorded so
 		// the next request's decide sees it, and goes back to the client.
-		if kind, what := tn.recordRefusal(facct, tn.anthropicRefusal(resp2, model, nowFn()), resp2); kind != "" {
+		if kind, what := tn.recordRefusal(facct, tn.accountRefusal(resp2, model), resp2); kind != "" {
 			log.Printf("⚠️  %d on %s lane=%s (account swap) %s=%s ratelimit[%s]",
 				resp2.StatusCode, facct, info.lane, kind, what, ratelimitDetail(resp2.Header))
 		}

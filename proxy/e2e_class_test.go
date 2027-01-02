@@ -1144,19 +1144,19 @@ func TestE2EClassKimiNotEntitled403Walks(t *testing.T) {
 	}
 }
 
-// A bare provider 403 (auth, not quota) is NOT a ladder trigger: the client
-// must see it, and nothing cools.
+// A bare 403 is not exhaustion: nothing cools. It is the account's, not the
+// request's, so the walk moves on.
 func TestE2EClassProviderAuth403IsNotExhaustion(t *testing.T) {
 	m := classMemberPref{ID: "kimi/kimi-k3", Kind: "provider", Provider: "kimi", Model: "kimi-k3"}
 	resp := &http.Response{StatusCode: 403, Header: http.Header{},
 		Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"permission_error","message":"invalid api key"}}`))}
-	if r := lan.rungRefusal(m, resp); r.walks() {
-		t.Fatalf("an auth 403 must not walk, classified %q", r.class)
+	if r := lan.rungRefusal(m, resp); !r.walks() || r.records() || !r.auth {
+		t.Fatalf("an auth 403 walks and records nothing, classified %q", r.class)
 	}
 	anth := classMemberPref{ID: "lane:opus", Kind: "anthropic", Lane: "opus", Model: "claude-opus-5"}
 	resp = &http.Response{StatusCode: 403, Header: http.Header{},
 		Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"permission_error","message":"You've reached your usage limit for this billing cycle."}}`))}
-	if r := lan.rungRefusal(anth, resp); r.walks() {
+	if r := lan.rungRefusal(anth, resp); !r.walks() || r.records() || !r.auth {
 		t.Fatalf("a 403 on an anthropic member is auth, never quota, classified %q", r.class)
 	}
 }

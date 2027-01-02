@@ -87,7 +87,8 @@ func TestClassifyHeadRowTable(t *testing.T) {
 		{"row5 head half not final", memAnth, bg, hResp(200, nil, ""), nil, "5", sigHealthy, "", "", "", false},
 		{"row6 codex 429", memGpt, bg, hResp(429, nil, `{}`), nil, "6", sigQuota, "", ladderWalkQuota, evNone, true},
 		// C7: a codex 403 is auth whatever its words say (the wire re-auths it).
-		{"row9 codex 403 with quota words", memGpt, bg, hResp(403, nil, quota403Body), nil, "9", sigAuth, "", ladderStop, evNone, true},
+		// A refused sign-in counts as one and walks, on every wire.
+		{"row9 codex 403 with quota words", memGpt, bg, hResp(403, nil, quota403Body), nil, "9", sigAuth, "", ladderWalkQuota, evNone, true},
 		{"row10 kimi quota 403", memKimi, bg, hResp(403, nil, quota403Body), nil, "10", sigQuota, "", ladderWalkQuota, evNone, true},
 		{"row13 anthropic capacity 429", memAnth, bg, hResp(429, map[string]string{"Anthropic-Ratelimit-Unified-Status": "allowed_warning"}, `{}`), nil, "13", sigQuota, "", ladderWalkQuota, evNone, true},
 		{"row14 shape-rejected 429 still walks", memAnth, bg, hResp(429, nil, shape429Body), nil, "14", sigClient, "", ladderWalkQuota, evNone, true},
@@ -97,19 +98,20 @@ func TestClassifyHeadRowTable(t *testing.T) {
 		{"row13 anthropic 400 credit balance too low", memAnth, bg, hResp(400, nil, anthCreditTooLow400), nil, "13", sigQuota, "", ladderWalkQuota, evNone, true},
 		{"row13 anthropic 402 billing", memAnth, bg, hResp(402, nil, anthBilling402), nil, "13", sigQuota, "", ladderWalkQuota, evNone, true},
 		{"row6 codex billing code", memGpt, bg, hResp(429, nil, codexCreditExhausted429), nil, "6", sigQuota, "", ladderWalkQuota, evNone, true},
-		{"row20 anthropic invalid 400", memAnth, bg, hResp(400, nil, anthInvalid400), nil, "20", sigUnknown, "", ladderReturn, evNone, true},
-		{"row20 kimi invalid 400", memKimi, bg, hResp(400, nil, `{"error":{"type":"invalid_request_error","message":"bad"}}`), nil, "20", sigUnknown, "", ladderReturn, evNone, true},
-		{"row9 codex 401", memGpt, bg, hResp(401, nil, ""), nil, "9", sigAuth, "", ladderStop, evNone, true},
-		{"row9 codex non-quota 403", memGpt, bg, hResp(403, nil, `{"error":"forbidden"}`), nil, "9", sigAuth, "", ladderStop, evNone, true},
+		{"row8 anthropic invalid 400", memAnth, bg, hResp(400, nil, anthInvalid400), nil, "8", sigClient, "", ladderStop, evNone, true},
+		{"row8 kimi invalid 400", memKimi, bg, hResp(400, nil, `{"error":{"type":"invalid_request_error","message":"bad"}}`), nil, "8", sigClient, "", ladderStop, evNone, true},
+		{"row9 codex 401", memGpt, bg, hResp(401, nil, ""), nil, "9", sigAuth, "", ladderWalkQuota, evNone, true},
+		{"row9 codex non-quota 403", memGpt, bg, hResp(403, nil, `{"error":"forbidden"}`), nil, "9", sigAuth, "", ladderWalkQuota, evNone, true},
 		{"row7 codex 502", memGpt, bg, hResp(502, nil, ""), nil, "7", sigDegraded, "http_5xx", ladderDetour, evDeg, true},
 		{"row8 codex 400", memGpt, bg, hResp(400, nil, ""), nil, "8", sigClient, "", ladderStop, evNone, true},
 		{"row11 kimi 500", memKimi, bg, hResp(500, nil, ""), nil, "11", sigDegraded, "http_5xx", ladderDetour, evDeg, true},
 		{"row15 anthropic 529", memAnth, bg, hResp(529, nil, ""), nil, "15", sigDegraded, "upstream_529", ladderDetour, evDeg, true},
 		{"row16 anthropic 500", memAnth, bg, hResp(500, nil, ""), nil, "16", sigDegraded, "http_5xx", ladderDetour, evDeg, true},
-		{"row20 anthropic 404 residual", memAnth, bg, hResp(404, nil, ""), nil, "20", sigUnknown, "", ladderReturn, evNone, true},
-		{"row20 kimi non-quota 403 residual", memKimi, bg, hResp(403, nil, `{"error":"forbidden"}`), nil, "20", sigUnknown, "", ladderReturn, evNone, true},
+		{"row14 anthropic 404", memAnth, bg, hResp(404, nil, ""), nil, "14", sigClient, "", ladderWalkQuota, evNone, true},
+		{"row9 kimi non-quota 403", memKimi, bg, hResp(403, nil, `{"error":"forbidden"}`), nil, "9", sigAuth, "", ladderWalkQuota, evNone, true},
+		{"row20 a redirect is no refusal", memKimi, bg, hResp(302, nil, ""), nil, "20", sigUnknown, "", ladderReturn, evNone, true},
 	}
-	walkRows := map[string]bool{"6": true, "10": true, "12": true, "13": true, "14": true}
+	walkRows := map[string]bool{"9": true, "6": true, "10": true, "12": true, "13": true, "14": true}
 	seen := map[string]bool{}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

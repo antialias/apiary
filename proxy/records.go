@@ -29,7 +29,11 @@ package main
 //
 // Either ends at the owner's re-check (the account's recheck_epoch in
 // /preferred), and when the account serves a request the record would bind.
-// A throttle lasts its Retry-After or forcedCooldown.
+// A throttle lasts its Retry-After or forcedCooldown. A refused sign-in signs
+// the account out here (the check's sign_in) for forcedCooldown, or until a
+// newer poll by the brain says its sign-in is good: the brain's own word on it
+// (the standing's sign_in) comes with its next poll, and until then every
+// request would dial the dead sign-in first.
 //
 // The overlay is the other half of §2.7: the per-response partial readings an
 // upstream sends on every reply (codex x-codex-*, Anthropic unified-*). Per
@@ -56,8 +60,10 @@ const (
 	recUnpaid      = refUnpaid      // the money pot can't pay
 	recNotEntitled = refNotEntitled // the plan, or one model, is not included
 	recThrottled   = refThrottled   // rate, burst or concurrency: deranks, never `no` (§2.3)
+	recSignIn      = refSignIn      // the sign-in is refused: the account is signed out
 
 	limitThrottle = "throttle"
+	limitSignIn   = "sign_in"
 
 	// potCredits is a subscription account's one money pot, its credits
 	// (pot id "<account>/credits").
@@ -216,6 +222,13 @@ func (tn *tenant) recordRefusal(account string, ref refusal, resp *http.Response
 		r := tn.recordThrottle(account, status, ref.detail, h)
 		return recThrottled, "throttle until " + r.until.UTC().Format(time.RFC3339)
 	}
+	if ref.class == refSignIn {
+		r := refusalRecord{kind: recSignIn, refusedAt: now, until: now.Add(forcedCooldown), status: status, detail: ref.detail}
+		tn.recMu.Lock()
+		tn.records[recKey{account, limitSignIn}] = r
+		tn.recMu.Unlock()
+		return recSignIn, "signed out until " + r.until.UTC().Format(time.RFC3339) + " or a newer reading"
+	}
 	st := tn.standingRead(account, now)
 	var parts []string
 	for _, l := range ref.limits {
@@ -304,13 +317,13 @@ func (tn *tenant) spentRecordOf(account string, now time.Time) (refusalRecord, b
 }
 
 // noteServed ends what a 2xx on the allowance disproves: the throttle on the
-// account, every unscoped window, the scoped window the served route binds,
+// account, a refused sign-in, every unscoped window, the scoped window the served route binds,
 // the plan's entitlement, and the record on the served model. at is when the
 // served request was sent: a record written at or after it stands, since the
 // upstream may have answered that refusal after the success. Another scope's
 // record stays in force.
 func (tn *tenant) noteServed(account, scope, model string, at time.Time) {
-	ends := map[string]bool{limitThrottle: true, "five_hour": true, "seven_day": true, limitEntitlement: true}
+	ends := map[string]bool{limitThrottle: true, limitSignIn: true, "five_hour": true, "seven_day": true, limitEntitlement: true}
 	if scope != "" {
 		ends["scoped:"+scope] = true
 	}
@@ -321,9 +334,9 @@ func (tn *tenant) noteServed(account, scope, model string, at time.Time) {
 }
 
 // notePaidServed ends what a 2xx a money pot paid for disproves: that pot's
-// unpaid record, and the throttle.
+// unpaid record, the throttle and a refused sign-in.
 func (tn *tenant) notePaidServed(account, pot string, at time.Time) {
-	tn.endRecords(account, map[string]bool{pot: true, limitThrottle: true}, at, "served on "+pot)
+	tn.endRecords(account, map[string]bool{pot: true, limitThrottle: true, limitSignIn: true}, at, "served on "+pot)
 }
 
 // endRecords ends the records on account that ends names, written before at.
@@ -358,7 +371,8 @@ func (tn *tenant) endRecords(account string, ends map[string]bool, at time.Time,
 // pruneRecords runs after every brain document (accounts is the merged
 // standing), and reports nothing to the brain, which judges its own reading
 // by the same rule: expired records go; every record on an account older than its
-// recheck_epoch goes (the owner's re-check); and an attributed record ends,
+// recheck_epoch goes (the owner's re-check); a refused sign-in's goes at a
+// newer poll that finds the sign-in good; and an attributed record ends,
 // or learns its end, from the first reading of its limit newer than the
 // refusal (recordEnds).
 func (tn *tenant) pruneRecords(accounts map[string]acctStanding) {
@@ -377,6 +391,11 @@ func (tn *tenant) pruneRecords(accounts map[string]acctStanding) {
 		if e := st.RecheckEpoch; e != nil && unixSeconds(r.refusedAt) < *e {
 			delete(tn.records, k)
 			cleared = append(cleared, k.account+"/"+k.limit+" (re-check)")
+			continue
+		}
+		if r.kind == recSignIn && st.AsOf != nil && *st.AsOf > unixSeconds(r.refusedAt) && st.SignIn != signInRefused {
+			delete(tn.records, k)
+			cleared = append(cleared, k.account+"/"+k.limit)
 			continue
 		}
 		if !r.attributed {
@@ -754,6 +773,10 @@ func (tn *tenant) standingFor(account string, now time.Time) *acctStanding {
 	for limit, r := range recs {
 		if !r.closes() || strings.HasPrefix(limit, "model:") {
 			continue // a model's record binds one dial, not the account: routeCheck applies it
+		}
+		if r.kind == recSignIn {
+			st.SignIn = signInRefused
+			continue
 		}
 		if r.kind == recUnpaid {
 			p := st.Money[limit]

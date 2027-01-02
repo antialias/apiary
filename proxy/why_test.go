@@ -109,13 +109,13 @@ func TestWhyOpenAIWire(t *testing.T) {
 	}
 }
 
-// A member's error the walk does not walk on (here an auth failure) is its
-// answer: answered=, with the status, never served= nor refused=.
+// A member's error the walk does not walk on (here the request's own 400) is
+// its answer: answered=, with the status, never served= nor refused=.
 func TestWhyAnErrorIsAnswered(t *testing.T) {
 	h, restore := newE2EClassOn(t, "kimi/kimi-k3", 0.61)
 	defer restore()
-	h.kimi401.Store(true)
-	resp := h.postSess(t, "claude-frontier", "CLIENT", "sess-why-401")
+	h.kimi400.Store(true)
+	resp := h.postSess(t, "claude-frontier", "CLIENT", "sess-why-400")
 	defer resp.Body.Close()
 	if resp.StatusCode < 400 {
 		t.Fatalf("status %d, want kimi's error passed on", resp.StatusCode)

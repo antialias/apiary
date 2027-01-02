@@ -75,6 +75,7 @@ type e2eHosted struct {
 	codexSeen chan codexHit   // requests that reached the codex upstream
 	deny      atomic.Bool     // when set, the hosted upstream returns 429
 	kimi401   atomic.Bool     // when set, the hosted upstream returns a 401 authentication_error
+	kimi400   atomic.Bool     // when set, the hosted upstream refuses the request itself (400)
 	hosted500 atomic.Bool     // controlled head failure for the health rollout gate
 	deny403   atomic.Bool     // when set, the hosted upstream returns kimi's quota 403 (#89)
 	stall     atomic.Bool     // when set, the hosted upstream accepts and then NEVER answers (a wedged rung)
@@ -139,6 +140,12 @@ func newE2EHosted(t *testing.T, kimiPathSuffix string) (*e2eHosted, func()) {
 			// canned 1000 is in upstream units for the scaling tests.
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"input_tokens":1000}`))
+			return
+		}
+		if h.kimi400.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}`)
 			return
 		}
 		if h.kimi401.Load() {

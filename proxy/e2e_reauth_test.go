@@ -344,10 +344,20 @@ func TestE2EReauthBurstFetchesOnce(t *testing.T) {
 	}
 }
 
-// A brain that hands back the refused copy (the grant itself is dead): no
-// retry loop, the proxy's own 403 naming the account, the brain not asked
-// again for 30s — and the cache never emptied.
-func TestE2EReauthStuckBrainAnswers403AndQuiets(t *testing.T) {
+// endSignInHold ends account's own sign_in record, so the next request dials
+// it again.
+func endSignInHold(account string) {
+	lan.recMu.Lock()
+	delete(lan.records, recKey{account, limitSignIn})
+	lan.recMu.Unlock()
+}
+
+// The brain holds the copy Anthropic refused: the sign-in itself is dead. The
+// request is served on the account's sibling, and the account is out for a
+// while, so the next request does not dial it at all. The brain is asked once
+// per reauthQuiet. With every account's sign-in dead the client gets the
+// proxy's 403, never a 401 its /login would answer.
+func TestE2EReauthDeadSignInMovesToTheSibling(t *testing.T) {
 	env, restore := newE2E(t)
 	defer restore()
 	logs := captureLogSync(t)
@@ -355,41 +365,38 @@ func TestE2EReauthStuckBrainAnswers403AndQuiets(t *testing.T) {
 	env.rotate(other)
 	dead := e2eToken(other)
 
-	want := "switch proxy: Anthropic refused the proxy's sign-in for " + other + ` ("` + revokedMsg + `"). ` +
-		"Your laptop login is not used here; /login cannot fix it. " + reauthSeeWhere
-	post := func() {
+	// post is served by the sibling, after the dead copy when it is dialled.
+	post := func(dialsDead bool) {
 		t.Helper()
 		resp := env.post(t, "claude-fable-5", "CLIENT")
-		b := readAll(t, resp)
-		var e struct {
-			Type  string `json:"type"`
-			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
+		if b := readAll(t, resp); resp.StatusCode != 200 {
+			t.Fatalf("reply = %d %s, want the sibling's 200", resp.StatusCode, b)
 		}
-		if resp.StatusCode != 403 || json.Unmarshal(b, &e) != nil || e.Type != "error" ||
-			e.Error.Type != "permission_error" || e.Error.Message != want {
-			t.Fatalf("reply = %d %s, want the proxy's 403 permission_error %q", resp.StatusCode, b, want)
+		if dialsDead {
+			if h := env.hit(t); h.auth != "Bearer "+dead {
+				t.Fatalf("hit on %q, want the dead copy first", h.auth)
+			}
 		}
-		if h := env.hit(t); h.auth != "Bearer "+dead {
-			t.Fatalf("hit on %q", h.auth)
+		if h := env.hit(t); h.auth != "Bearer "+e2eToken(native) {
+			t.Fatalf("hit on %q, want the sibling's copy", h.auth)
 		}
 		select {
 		case h := <-env.seen:
-			t.Fatalf("a same-token reauth must not retry: %+v", h)
+			t.Fatalf("one more hop: %+v", h)
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
 
-	post()
+	post(true)
 	wantRefetch(t, env, dead)
 	if l := logs.String(); !strings.Contains(l, reauthLine(other, dead)) ||
 		!strings.Contains(l, "— brain returned the same token; answered 403") {
 		t.Fatalf("log lacks the same-token line:\n%s", l)
 	}
+	post(false) // the account is out: its dead copy is not dialled
 
-	post() // inside the 30s: the brain is not asked
+	endSignInHold(other)
+	post(true) // dialled again inside the 30s: the brain is not asked
 	if n := env.refusedCalls.Load(); n != 1 {
 		t.Fatalf("refused_fp calls = %d inside the quiet, want 1", n)
 	}
@@ -406,13 +413,31 @@ func TestE2EReauthStuckBrainAnswers403AndQuiets(t *testing.T) {
 	e.quietUntil = time.Now().Add(-time.Second) // the 30s are up
 	lan.tokens[other] = e
 	lan.tokMu.Unlock()
-	post()
+	endSignInHold(other)
+	post(true)
 	if n := env.refusedCalls.Load(); n != 2 {
 		t.Fatalf("refused_fp calls = %d after the quiet, want 2", n)
 	}
 	row := statusTokens(t, env)[other]
 	if last, _ := row["last_refused"].(map[string]any); row["reauths"] != float64(2) || last["fp"] != fp("Bearer "+dead) {
 		t.Fatalf("anthropic_tokens[%s] = %v", other, row)
+	}
+
+	env.revokeCopy(native) // the sibling's sign-in dies too
+	resp := env.post(t, "claude-fable-5", "CLIENT")
+	b := readAll(t, resp)
+	var env403 struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	want := "switch proxy: Anthropic refused the proxy's sign-in for " + native + ` ("` + revokedMsg + `"). ` +
+		"Your laptop login is not used here; /login cannot fix it. " + reauthSeeWhere
+	if resp.StatusCode != 403 || json.Unmarshal(b, &env403) != nil || env403.Type != "error" ||
+		env403.Error.Type != "permission_error" || env403.Error.Message != want {
+		t.Fatalf("reply = %d %s, want the proxy's 403 permission_error %q", resp.StatusCode, b, want)
 	}
 }
 
@@ -460,8 +485,8 @@ func TestE2EReauthFailedFetchQuietsBriefly(t *testing.T) {
 	}
 }
 
-// A fresh copy refused at once: the 403, and the account quiet, so the next
-// request does not ask again.
+// A fresh copy refused at once is a dead sign-in too: the sibling serves, and
+// the next request neither dials the account nor asks the brain.
 func TestE2EReauthFreshCopyAlsoRefused(t *testing.T) {
 	env, restore := newE2E(t)
 	defer restore()
@@ -471,12 +496,11 @@ func TestE2EReauthFreshCopyAlsoRefused(t *testing.T) {
 	fresh := env.brainCopy(other)
 
 	resp := env.post(t, "claude-fable-5", "CLIENT")
-	b := readAll(t, resp)
-	if resp.StatusCode != 403 || !strings.Contains(string(b), `"message":"switch proxy: Anthropic refused the proxy's sign-in for `+other) {
-		t.Fatalf("reply = %d %s, want the proxy's 403", resp.StatusCode, b)
+	if b := readAll(t, resp); resp.StatusCode != 200 {
+		t.Fatalf("reply = %d %s, want the sibling's 200", resp.StatusCode, b)
 	}
-	if a, b := env.hit(t), env.hit(t); a.auth != "Bearer "+e2eToken(other) || b.auth != "Bearer "+fresh {
-		t.Fatalf("hits %q -> %q, want one retry on the fresh copy", a.auth, b.auth)
+	if a, b, c := env.hit(t), env.hit(t), env.hit(t); a.auth != "Bearer "+e2eToken(other) || b.auth != "Bearer "+fresh || c.auth != "Bearer "+e2eToken(native) {
+		t.Fatalf("hits %q -> %q -> %q, want one retry on the fresh copy, then the sibling", a.auth, b.auth, c.auth)
 	}
 	if !strings.Contains(logs.String(), "upstream 401 "+other+` on the retry: "`+revokedMsg+`" (fp `+fp("Bearer "+fresh)) {
 		t.Fatalf("log lacks the retry's line:\n%s", logs.String())
@@ -484,37 +508,36 @@ func TestE2EReauthFreshCopyAlsoRefused(t *testing.T) {
 
 	resp = env.post(t, "claude-fable-5", "CLIENT")
 	readAll(t, resp)
-	env.hit(t)
-	if resp.StatusCode != 403 || env.refusedCalls.Load() != 1 {
-		t.Fatalf("next = %d with %d refused_fp calls, want 403 and still 1", resp.StatusCode, env.refusedCalls.Load())
+	if h := env.hit(t); resp.StatusCode != 200 || h.auth != "Bearer "+e2eToken(native) || env.refusedCalls.Load() != 1 {
+		t.Fatalf("next = %d on %q with %d refused_fp calls, want the sibling's 200 and still 1", resp.StatusCode, h.auth, env.refusedCalls.Load())
 	}
 }
 
 // A kimi 401 is kimi's: its hop has no wire either, but it is not an
-// Anthropic account's copy. It goes back as it came, and the brain is not asked.
-func TestE2EReauthKimi401PassesThrough(t *testing.T) {
+// Anthropic account's copy. The brain is not asked for one; the class's next
+// member serves, and the next request does not dial kimi first.
+func TestE2EReauthKimi401MovesOn(t *testing.T) {
 	h, restore := newE2EClassOn(t, "kimi/kimi-k3", 1.0)
 	defer restore()
 	h.kimi401.Store(true)
 
-	resp := h.postSess(t, "claude-frontier", "CLIENT", "sess-reauth-kimi")
-	b := readAll(t, resp)
-	if resp.StatusCode != 401 || string(b) != e2eKimi401 {
-		t.Fatalf("reply = %d %s, want kimi's 401 unchanged", resp.StatusCode, b)
+	for i, kimiDials := range []int{1, 0} {
+		resp := h.postSess(t, "claude-frontier", "CLIENT", "sess-reauth-kimi")
+		if b := readAll(t, resp); resp.StatusCode != 200 {
+			t.Fatalf("request %d: reply = %d %s, want the next member's 200", i, resp.StatusCode, b)
+		}
+		if kimiDials == 1 {
+			h.hostedHit(t)
+		}
+		h.hit(t) // Anthropic's, as the next member
+		select {
+		case hit := <-h.hosted:
+			t.Fatalf("request %d: kimi was dialled once too often: %+v", i, hit)
+		default:
+		}
 	}
-	h.hostedHit(t)
 	if n := h.refusedCalls.Load(); n != 0 {
 		t.Fatalf("a kimi 401 asked the brain for an Anthropic copy (%d refused_fp calls)", n)
-	}
-	select {
-	case hit := <-h.seen:
-		t.Fatalf("a kimi 401 reached Anthropic: %+v", hit)
-	default:
-	}
-	select {
-	case hit := <-h.hosted:
-		t.Fatalf("a kimi 401 must not retry: %+v", hit)
-	default:
 	}
 }
 

@@ -121,7 +121,10 @@ func TestRefusalClassesFromRecordedResponses(t *testing.T) {
 		{"anthropic Console spend cap (429 enforced_spend_limit_reached)", memAnth, 429, nil, anthSpendCap429, refUnpaid, "credits/pot", true},
 		{"anthropic other 400", memAnth, 400, nil, anthInvalid400, refInvalid, "", false},
 		{"anthropic 529", memAnth, 529, nil, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, refDegraded, "", false},
-		{"anthropic 401 has no class", memAnth, 401, nil, `{}`, "", "", false},
+		{"anthropic 401", memAnth, 401, nil, `{}`, refSignIn, "", true},
+		{"anthropic sign-in refused twice (the proxy's 403)", memAnth, 403, map[string]string{signInHeader: signInRefused}, `{}`, refSignIn, "", true},
+		{"anthropic 403", memAnth, 403, nil, `{}`, refWrongMember, "", true},
+		{"anthropic unknown model (404)", memAnth, 404, nil, `{"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}`, refWrongMember, "", true},
 
 		// Codex.
 		{"codex S9 weekly", memGpt, 429, codexWeek, codexS9, refSpent, "seven_day/window", true},
@@ -135,7 +138,8 @@ func TestRefusalClassesFromRecordedResponses(t *testing.T) {
 		{"codex insufficient_quota", memGpt, 429, nil, codexInsufficient429, refUnpaid, "credits/pot/readable", true},
 		{"codex slow_down", memGpt, 429, map[string]string{"Retry-After": "7"}, codexSlowDown429, refThrottled, "", true},
 		{"codex bare 429", memGpt, 429, nil, `{}`, refThrottled, "", true},
-		{"codex 403 is auth", memGpt, 403, nil, kimiAuth403, "", "", false},
+		{"codex 401", memGpt, 401, nil, `{"detail":"Unauthorized"}`, refSignIn, "", true},
+		{"codex 403 is auth", memGpt, 403, nil, kimiAuth403, refWrongMember, "", true},
 		{"codex 400", memGpt, 400, nil, `{"error":{"message":"bad"}}`, refInvalid, "", false},
 		{"codex 400: model not offered to a ChatGPT account", memGpt, 400, nil, codexModelNotOffered400, refNotEntitled, "model:gpt-5.6/model", true},
 		{"codex 400: model not offered, as a bare detail", memGpt, 400, nil, codexModelNotOfferedDetail400, refNotEntitled, "model:gpt-5.6/model", true},
@@ -155,7 +159,8 @@ func TestRefusalClassesFromRecordedResponses(t *testing.T) {
 		{"kimi unable to verify membership", memKimi, 403, nil, kimiVerifyMember403, refNotEntitled, "entitlement/entitlement/readable", true},
 		{"kimi model not in plan", memKimi, 403, nil, kimiModel403, refNotEntitled, "model:kimi-k3/model", true},
 		{"kimi concurrency", memKimi, 429, nil, kimiConcurrent429, refThrottled, "", true},
-		{"kimi auth 403 has no class", memKimi, 403, nil, kimiAuth403, "", "", false},
+		{"kimi auth 403", memKimi, 403, nil, kimiAuth403, refWrongMember, "", true},
+		{"kimi 401", memKimi, 401, nil, e2eKimi401, refSignIn, "", true},
 		{"kimi 400", memKimi, 400, nil, `{"error":{"message":"bad"}}`, refInvalid, "", false},
 		{"kimi 500", memKimi, 500, nil, ``, refDegraded, "", false},
 	} {

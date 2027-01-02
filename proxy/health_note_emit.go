@@ -22,10 +22,10 @@ import (
 var healthNotesEnabled = true // startup-only; SWITCH_HEALTH_NOTES=off disables emission, never stripping
 
 type noteWalkCause struct {
-	member        string
-	status        int // 0 = transport failure; never render the upstream error text
-	reset         time.Time
-	shapeRejected bool
+	member string
+	status int // 0 = transport failure; never render the upstream error text
+	reset  time.Time
+	class  string // the refusal's (refusal.go); "" for a health walk's
 }
 
 func captureNoteWalk(member string, resp *http.Response) *noteWalkCause {
@@ -179,8 +179,11 @@ func (c *noteWalkCause) quotaPhrase() string {
 	if c == nil {
 		return "quota unavailable"
 	}
-	if c.shapeRejected {
-		return noteLabel(c.member) + " rejected this request (429)"
+	switch c.class {
+	case refWrongMember:
+		return fmt.Sprintf("%s rejected this request (%d)", noteLabel(c.member), c.status)
+	case refSignIn:
+		return noteLabel(c.member) + "'s sign-in was refused"
 	}
 	s := noteLabel(c.member) + " is out of quota"
 	if !c.reset.IsZero() {
@@ -220,8 +223,11 @@ func renderResponseNote(d noteDecision) (kind, line string) {
 		}
 	case d.walked == "quota":
 		kind, line = "walk_quota", d.quota.quotaPhrase()+"; answered by "+s
-		if d.quota != nil && d.quota.member == d.served && !d.quota.shapeRejected {
+		if d.quota != nil && d.quota.member == d.served && d.quota.class != refWrongMember {
 			line = "answered by " + s + " on another account — one account is out of quota"
+			if d.quota.class == refSignIn {
+				line = "answered by " + s + " on another account — one account's sign-in was refused"
+			}
 		}
 	case d.probe:
 		kind, line = "probe", "this request probed "+s
@@ -291,8 +297,11 @@ func renderResponseNote(d noteDecision) (kind, line string) {
 			line = "answered by " + s + " — " + why
 			if d.walked == "both" && d.quota != nil {
 				cause := " quota refusal"
-				if d.quota.shapeRejected {
+				switch d.quota.class {
+				case refWrongMember:
 					cause = " request rejected"
+				case refSignIn:
+					cause = " sign-in refused"
 				}
 				line += "; " + short(noteLabel(d.quota.member)) + cause
 			}

@@ -1425,7 +1425,7 @@ func (t *failoverTransport) classRoundTripInner(req *http.Request, info reqInfo)
 	before := cc.served.snapshot().attempts
 	if tn.health != nil {
 		cc.quotaNote = captureNoteWalk(cc.member.ID, resp)
-		cc.quotaNote.shapeRejected = out.refusal.class == refWrongMember
+		cc.quotaNote.class = out.refusal.class
 	}
 	resp, err, exhausted := t.walkRungs(req, info, resp, out.refusal, walkOpt{markQuota: true, announce: true})
 	if tn.health != nil && cc.served.snapshot().attempts > before {
@@ -1511,25 +1511,24 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 
 	if !opt.health && cc.member.Kind == "anthropic" && ref.class == refWrongMember {
 		// #90: not capacity. The account is fine; this CLIENT's request shape is
-		// what Anthropic refused. No record (§2.6: a wrong-member refusal is no
-		// usage fact about anyone), no sibling swap, no lane switchover — walk
-		// to a rung whose credential this client can use.
-		log.Printf("⚠️  429 on class %s member %s is a client-shape rejection (message \"Error\", no ratelimit headers) — not capacity; account %s untouched, walking",
-			cc.class, cc.member.ID, info.eff)
-		crossReason = "client-shape rejection — mid-request member failover"
+		// what Anthropic refused, or a model or door it has not got. No record
+		// (§2.6: a wrong-member refusal is no usage fact about anyone), no
+		// sibling swap, no lane switchover — walk to another rung.
+		log.Printf("⚠️  %d on class %s member %s is not the account's (%s) — account %s untouched, walking",
+			resp.StatusCode, cc.class, cc.member.ID, ref.detail, info.eff)
 	} else if !opt.health && cc.member.Kind == "anthropic" {
-		// A 429 on one account says nothing about the route's other accounts —
+		// A refusal on one account says nothing about the route's other accounts —
 		// swap accounts on the SAME member first (§2.2 row 8).
 		note(cc.member, info.eff, info.check, resp, ref)
 		if ftok, facct, fc, ok := tn.failoverRoute(cc.member.Route, cc.member.Lane, cc.member.Model, info.eff); ok &&
 			!(len(throttled) > 0 && fc.paid()) {
-			log.Printf("⚠️  429 on %s — retrying class member %s on account %s check=%s", info.eff, cc.member.ID, facct, fc)
+			log.Printf("⚠️  %d on %s — retrying class member %s on account %s check=%s", resp.StatusCode, info.eff, cc.member.ID, facct, fc)
 			tn.forceEffective(cc.member.Lane, facct)
 			st.mu.Lock()
 			st.switches++
 			st.mu.Unlock()
 			if opt.announce {
-				tn.announceSwitch(cc.member.Lane, info.eff, facct, "hit a usage limit ("+ref.class+") — auto-flipped mid-request")
+				tn.announceSwitch(cc.member.Lane, info.eff, facct, ref.swapWords()+" — auto-flipped mid-request")
 			}
 			resp.Body.Close()
 			req2 := req.Clone(withAnthDial(context.WithValue(req.Context(), servedCheckKey{}, fc), facct, body))
@@ -1566,14 +1565,14 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 		if info.poolAccount != "" && ref.class != refInvalid {
 			if alt, _, ok := tn.providerMemberDial(cc.member, "", false, countTokens, nowFn()); ok && alt != info.poolAccount {
 				if req2, eff2, ac, ok := t.rebuildForMember(req, cc, cc.member, alt, false); ok {
-					log.Printf("⚠️  429 on %s — retrying class member %s on pool account %s check=%s",
-						info.eff, cc.member.ID, alt, ac)
+					log.Printf("⚠️  refused (%s) on %s — retrying class member %s on pool account %s check=%s",
+						ref.class, info.eff, cc.member.ID, alt, ac)
 					st.mu.Lock()
 					st.switches++
 					st.mu.Unlock()
 					if opt.announce {
 						tn.announceClassSwitch(cc.class, cc.session, info.eff, eff2,
-							"429 — mid-request pool account failover")
+							ref.swapWords()+" — mid-request pool account failover")
 					}
 					if resp != nil {
 						resp.Body.Close()
@@ -1705,7 +1704,7 @@ func (t *failoverTransport) walkRungs(req *http.Request, info reqInfo, resp *htt
 // refusalCross is the cross announcement's reason for a refusal the walk moves on
 // from: its status and its class (§2.6).
 func refusalCross(resp *http.Response, ref refusal) string {
-	if ref.class == refWrongMember && !ref.moves {
+	if ref.code == codeClientShape {
 		return "client-shape rejection — mid-request member failover"
 	}
 	status := 0

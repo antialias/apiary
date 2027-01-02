@@ -56,7 +56,9 @@ func (claudeCodeHarnessAdapter) ParseReport(req taskReportReq, _ classMemberPref
 }
 
 // classifyHarnessError maps common CLI error strings into the proxy's refusal
-// classes (50 §2.6): spent, throttled, degraded, invalid.
+// classes (50 §2.6): spent, throttled, wrong_member, degraded, invalid. A CLI
+// that is not signed in is wrong_member, not sign_in: the sign-in is that
+// machine's, and says nothing of the account's here.
 func classifyHarnessError(detail, stderr, windowName string) refusal {
 	low := strings.ToLower(detail + "\n" + stderr)
 	switch {
@@ -77,6 +79,13 @@ func classifyHarnessError(detail, stderr, windowName string) refusal {
 		strings.Contains(low, "too many requests") ||
 		strings.Contains(low, "overloaded"):
 		return refusal{class: refThrottled, detail: detail}
+	case strings.Contains(low, "authentication") ||
+		strings.Contains(low, "unauthorized") ||
+		strings.Contains(low, "invalid api key") ||
+		strings.Contains(low, "run /login") ||
+		strings.Contains(low, "not logged in") ||
+		strings.Contains(low, "not signed in"):
+		return refusal{class: refWrongMember, detail: detail}
 	case strings.Contains(low, "invalid") ||
 		strings.Contains(low, "unknown flag") ||
 		strings.Contains(low, "unknown option"):

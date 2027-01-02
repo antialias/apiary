@@ -151,12 +151,12 @@ func classify(m classMemberPref, ctx context.Context, resp *http.Response, err e
 		// fewer. degraded and invalid keep their wire's rows below.
 		out.sig, out.ladder, out.evidence = sigQuota, ladderWalkQuota, evNone
 		switch {
-		case w == "codex" && (resp.StatusCode == 401 || resp.StatusCode == 403):
-			out.row, out.sig = "9", sigAuth // an image request's: still an auth failure, and it walks
+		case ref.auth:
+			out.row, out.sig = "9", sigAuth // a refused sign-in, on any wire: counted, and it walks
 		case ref.class == refInvalid:
 			out.row, out.sig = "14", sigClient // an image request's: this member's 400, the next is tried
 		case ref.class == refWrongMember:
-			out.row, out.sig = "14", sigClient // #90: the client's shape, not capacity — still walks
+			out.row, out.sig = "14", sigClient // not capacity (#90's client shape, a model it has not got) — still walks
 		case resp.StatusCode == 403:
 			out.row = "10" // a provider's quota 403 (#89): Kimi's wordings
 		case w == "codex":
@@ -168,37 +168,35 @@ func classify(m classMemberPref, ctx context.Context, resp *http.Response, err e
 		}
 		return out
 	}
+	// What does not walk is the provider failing, or the request's own fault:
+	// every refusal has a class (rungRefusal).
 	sc := resp.StatusCode
-	switch w {
-	case "codex":
-		switch {
-		case sc == 401 || sc == 403:
-			out.row, out.sig, out.ladder, out.evidence = "9", sigAuth, ladderStop, evNone
-		case sc >= 500:
-			out.row, out.sig, out.cause, out.ladder, out.evidence = "7", sigDegraded, "http_5xx", ladderDetour, evDeg
-		case ref.class == refDegraded:
-			// The outage 404 (codexRefusal): the backend failing, row 7's
-			// ladder under its own cause.
-			out.row, out.sig, out.cause, out.ladder, out.evidence = "7", sigDegraded, "outage_404", ladderDetour, evDeg
-		case sc >= 400:
-			out.row, out.sig, out.ladder, out.evidence = "8", sigClient, ladderStop, evNone
-		}
-	case "bearer", "runway", "google":
-		if sc >= 500 {
-			out.row, out.sig, out.cause, out.ladder, out.evidence = "11", sigDegraded, "http_5xx", ladderDetour, evDeg
-		}
-	case "anthropic":
-		switch {
-		case sc == 529:
-			out.row, out.sig, out.cause, out.ladder, out.evidence = "15", sigDegraded, "upstream_529", ladderDetour, evDeg
-		case sc >= 500:
-			out.row, out.sig, out.cause, out.ladder, out.evidence = "16", sigDegraded, "http_5xx", ladderDetour, evDeg
-		}
-	}
-	if out.row == "" {
-		// Row 20, the head site's residual — load-bearing: health acts only on
-		// causes it can name (signals-11). No sample; Rule 4 only.
+	switch ref.class {
+	case "":
+		// Row 20, the head site's residual: no refusal (a redirect, a 2xx that
+		// is not 200), and nothing health can name. No sample; Rule 4 only.
 		out.row, out.sig, out.ladder, out.evidence = "20", sigUnknown, ladderReturn, evNone
+		return out
+	case refInvalid:
+		out.row, out.sig, out.ladder, out.evidence = "8", sigClient, ladderStop, evNone
+		return out
+	}
+	out.sig, out.cause, out.ladder, out.evidence = sigDegraded, "http_5xx", ladderDetour, evDeg
+	switch {
+	case m.Kind == "anthropic" && sc == 529:
+		out.row, out.cause = "15", "upstream_529"
+	case m.Kind == "anthropic":
+		out.row = "16"
+	case w == "codex":
+		out.row = "7"
+	default:
+		out.row = "11"
+	}
+	switch sc {
+	case http.StatusNotFound:
+		out.cause = "outage_404" // codexRefusal: the backend failing, by a 404
+	case http.StatusRequestTimeout:
+		out.cause = "http_408"
 	}
 	return out
 }

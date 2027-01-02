@@ -498,10 +498,7 @@ func googleRefusal(resp *http.Response, model string) refusal {
 	case googleOverloaded, googleUnreadable:
 		return refusal{class: refDegraded, detail: detail, body: b}
 	}
-	if resp.StatusCode >= 500 {
-		return refusal{class: refDegraded, detail: detail, body: b}
-	}
-	return refusal{body: b}
+	return refusal{detail: detail, body: b}
 }
 
 // nextMidnightPacific returns the next midnight in America/Los_Angeles (the

@@ -186,9 +186,14 @@ func decisionRoute(cc *classRoute, state string) (hop, reason, header string) {
 		} else {
 			reason = "quota:429"
 			if cc.quotaNote != nil {
-				if cc.quotaNote.shapeRejected {
+				switch {
+				case cc.quotaNote.class == refSignIn:
+					reason = "refused:sign_in"
+				case cc.quotaNote.class == refWrongMember && cc.quotaNote.status == 429:
 					reason = "shape:429"
-				} else if cc.quotaNote.status == 403 {
+				case cc.quotaNote.class == refWrongMember:
+					reason = "refused:wrong_member"
+				case cc.quotaNote.status == 403:
 					reason = "quota:403"
 				}
 			}

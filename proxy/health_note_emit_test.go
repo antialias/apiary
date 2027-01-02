@@ -104,10 +104,16 @@ func TestNoteRendererRecoveryAndLabelEdges(t *testing.T) {
 	if strings.Contains(line, "until") {
 		t.Fatal("invented an unknown quota reset")
 	}
-	d.quota.shapeRejected = true
+	d.quota.class, d.quota.status = refWrongMember, 429
 	_, line = renderResponseNote(d)
 	if strings.Contains(line, "out of quota") || !strings.Contains(line, "rejected this request (429)") {
 		t.Fatalf("shape rejection mislabelled: %q", line)
+	}
+	assertNoteStrips(t, line)
+	d.quota.class, d.quota.status = refSignIn, 401
+	_, line = renderResponseNote(d)
+	if strings.Contains(line, "out of quota") || !strings.Contains(line, "sign-in was refused") {
+		t.Fatalf("a refused sign-in mislabelled: %q", line)
 	}
 	assertNoteStrips(t, line)
 }

@@ -176,7 +176,7 @@ func TestCapturedFable429MapsToFableScope(t *testing.T) {
 func recordAnthropic429(account, model string, h http.Header) (kind, what string) {
 	resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: h,
 		Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`))}
-	return lan.recordRefusal(account, lan.anthropicRefusal(resp, model, nowFn()), resp)
+	return lan.recordRefusal(account, lan.accountRefusal(resp, model), resp)
 }
 
 // A Fable 429 records on the Fable scope only (§2.6, A-D1, A-D2): the fable
